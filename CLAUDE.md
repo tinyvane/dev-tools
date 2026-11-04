@@ -49,6 +49,16 @@ Notes for future Claude sessions working on this repo.
    问题 root 对应 auto_clone.target 也随修复迁移。`sync --allow-empty` 只豁免候选检查，供首次克隆；
    `sync --rebaseline` 同样只豁免候选检查，供已有旧 Known 的新机器重新克隆；两者均
    不豁免根目录有效性、可读性或版本门禁。无参数仍显示帮助。保留配置备份与其他 schema 设置。
+   v2.39.0：交互 `sync`（非 `--status`）在全部问题都是 `config.NO_PROJECTS_REASON`（根目录有效但都无候选）、
+   已配 `[auto_clone]`、target 是某个 code_root、`auth.gh_available()`（仅 `shutil.which`）且
+   `state.load_state()` 可读时，先由 `cli._first_clone_offer` 显式询问首次克隆（只认 y/yes/是）。
+   确认即在预检里把 `args.allow_empty=True`；**Known 非空时同时 `args.rebaseline=True`**，原因见
+   rebaseline 一节。拒绝回到 `repair_code_roots`。`pull`/`push` 永不询问克隆，只提示改用 `sync`；
+   非交互仍返回 2。`help` 子命令与 `--help` 一样免配置、不联网，在预检之前处理。
+   `sync --no-publish` 下候选检查不计未发布普通目录，询问前须用 `include_unpublished=True` 再 scandir
+   一次，有候选就不当新机器；复查出现非 NO_PROJECTS 问题（目录变得不可读）同样不询问。
+   克隆提示处 Ctrl+C 经 `cli._PreflightCancelled` 让 main 返回 130、不进 repair；EOF 仍算拒绝。
+   target 与 root 比较用 `cli._same_path`（都存在时 `os.path.samefile`，覆盖大小写/软链/junction）。
 10. **`portablecodex context` 与 Git `sync` 必须保持完全分离**。`context status/doctor` 不经 code-root preflight、
     GitHub 或 SSH，且不写 sessions、`state_*.sqlite` 或配置。禁止内容、UUID 重复、rollout 与 index
     不一致要 fail closed。活跃性以目标 `thread-writer-locks/<session-id>.lock` 及后续的文件稳定窗口判定，
@@ -388,6 +398,11 @@ clone 的名字当成本地删除（比例可能低于阈值）直接归档。cl
 批量缺失保护触发时，仅用已有集合推测是否新机器并显示 roots 和计数，不新增子进程或网络调用。
 交互必须显式输入 `y` / `yes` / `是` 才重建，其余输入、EOF、Ctrl+C 均 abort；不提供批量归档
 交互选项。非交互保持 abort，提示显式运行 `codesync sync --rebaseline`；未触发 guard 不询问。
+面向用户的措辞统一为“新机器首次同步 / 重建本机仓库清单”。v2.39.0 的新机器首次克隆提示在
+Known 非空时**必须**隐含 rebaseline：本地全空 + 旧 Known 时缺失比例为 100%，而
+`abort_if_local_missing_pct=100` 时 `100 > 100` 不成立、guard 不触发，to_archive 等于全部旧 Known，
+倒计时后会批量归档 GitHub（`test_known_rebaseline.py` 的 pct100 对照用例锁住）。单独
+`--allow-empty` 在脚本里仍有此风险，语义本次未改。
 
 ## subprocess 超时分层（v2.20.0）
 
@@ -697,6 +712,8 @@ opt-out：
   不只是性能取舍。
 - `no_pull` 时**必须跳过 `update_submodules`**：没有新的父提交，就没有要 checkout 的 submodule SHA，
   而照跑会在 push-only 的运行中移动 submodule 工作区。
+- 反过来，`pull` 的 `no_clone` 只挡顶层 auto-clone：默认 `submodule update --init --recursive`
+  仍会克隆未初始化的子模块。帮助文案只能承诺“不克隆新仓库”，不能写“不会克隆任何仓库”。
 - 两者都在 `cli._SSH_COMMANDS` 里（要联网）。
 
 ### auto-commit（v2.4.0，`git_ops.auto_commit_dirty`）
@@ -1087,6 +1104,18 @@ CI 矩阵。修复行为或测试时不得通过扩大 ignore 规则掩盖新告
 
 **parser 是 best-effort**，不是完整 PowerShell parser。复杂表达式（`"$env:USERPROFILE\..."`）目前依赖字面字符串匹配。如果用户 V1 配置写得花，可能解析不全 —— 这是已知边界，不修，因为这是一次性迁移。
 
+## CLI 帮助中文化（v2.39.0）
+
+`cli_help.py` 集中放 `ZhArgumentParser` / `ZhHelpFormatter`：中文 `-h`、`用法:` 前缀、
+`位置参数` / `选项` 标题、argparse 报错的小正则翻译表（匹配不到退回原文），按显示宽度折行
+（CJK 占 2 列，复用 `status.visual_width`）。子解析器自动继承该类。**不用 gettext、不 patch
+`argparse._`**（进程级副作用）。描述/epilog 是 RawDescription，换行需手写，每行显示宽度须 ≤ 80。
+`tests/test_cli_help.py` 强制每个参数和子命令都有中文 help/description、无英文标题、80 列不超宽；
+唯一允许 `SUPPRESS` 的参数是废弃 no-op `sync --push`。新增参数必须写中文 help，否则测试失败。
+`ZhArgumentParser` 默认 `allow_abbrev=False`（子解析器继承）：前缀缩写曾让 `sync --wor 3` 被当成
+`--workers 3` 直接跑了一次真实 sync。**别改回去**。参数的调用串（选项名 + metavar）必须是 ASCII：
+argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让整列错位（测试锁住）。
+
 ## 测试
 
 ```bash
@@ -1101,6 +1130,8 @@ pytest tests/
 - `test_config_migration.py`：核心 V1 PS1 解析
 - `test_toml_quoting.py`：Windows 路径在 TOML 中正确转义
 - `test_cli.py`：argparse 路由
+- `test_cli_help.py`：中文帮助覆盖率 / 宽度 / `help` 子命令
+- `test_first_clone_prompt.py`：新机器首次克隆提示
 
 **测试坑**：`tests/test_delete.py` 的默认 `harness` 整体 monkeypatch 了 `_push_before_trash`；任何
 触及“删除前同步”的测试必须使用 `harness_real_push`，否则真实 push/commit 路径根本没有被测到。

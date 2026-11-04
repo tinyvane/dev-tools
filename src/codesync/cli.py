@@ -93,6 +93,10 @@ def _runtime_root_problems(cfg, args):
     )
 
 
+class _PreflightCancelled(Exception):
+    """Ctrl+C during a preflight prompt: main() exits 130, like other cancels."""
+
+
 def _ensure_runtime_config(args: argparse.Namespace) -> bool:
     """Fail before repo/network work when configured roots cannot be scanned."""
     if not _uses_code_roots(args):
@@ -126,6 +130,18 @@ def _ensure_runtime_config(args: argparse.Namespace) -> bool:
     if not problems:
         return True
 
+    empty_roots = all(p.reason == config.NO_PROJECTS_REASON for p in problems)
+    if empty_roots and _can_prompt():
+        try:
+            if _first_clone_offer(cfg, args, problems):
+                return True
+        except KeyboardInterrupt:
+            # Ctrl+C at the clone prompt means "stop", not "decline and show
+            # me the code_roots repair prompt next".
+            print()
+            output.info("已取消。")
+            raise _PreflightCancelled from None
+
     output.section("启动配置检查")
     output.warn("当前已配置的同步路径不可用或没有可同步项目，未执行任何仓库或网络操作：")
     output.detail("同步范围取自配置文件，不会自动切换到当前运行目录。")
@@ -135,6 +151,11 @@ def _ensure_runtime_config(args: argparse.Namespace) -> bool:
         else:
             output.detail(f"  - {problem.expanded}（{problem.reason}）")
     output.detail(f"配置文件: {cfg_file}")
+    if empty_roots and args.command in {"pull", "push"}:
+        output.detail(
+            "pull / push 只处理本机已有的仓库，不会从 GitHub 克隆新仓库；"
+            "新机器首次克隆请先运行 codesync sync"
+        )
 
     if _can_prompt():
         from codesync.wizard import repair_code_roots
@@ -153,161 +174,351 @@ def _ensure_runtime_config(args: argparse.Namespace) -> bool:
             return False
 
     output.detail("请在交互式终端重跑当前命令完成修复，或手动编辑上述文件。")
-    if args.command == "sync":
-        output.detail("若确认是新机器的空目录，想从 GitHub 首次克隆，可显式运行 codesync sync --allow-empty。")
+    if empty_roots and args.command == "sync":
+        output.detail(
+            "看起来是新机器：在交互终端直接运行 codesync sync 会询问是否首次克隆；"
+            "脚本里请用 codesync sync --allow-empty"
+            "（本机已有旧仓库清单时请用 codesync sync --rebaseline）。"
+        )
     return False
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="codesync",
-        description="Personal multi-machine Git repository synchronization tool.",
+def _same_path(a, b) -> bool:
+    """Whether two configured paths name the same directory (local stat only).
+
+    samefile covers case-insensitive filesystems (incl. macOS), symlinks and
+    Windows junctions; when either path does not exist yet, fall back to a
+    resolved, case-normalised string comparison.
+    """
+    import os
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        pass
+
+    def norm(p) -> str:
+        return os.path.normcase(os.path.realpath(os.path.abspath(str(p))))
+    try:
+        return norm(a) == norm(b)
+    except (OSError, ValueError):
+        return False
+
+
+def _first_clone_offer(cfg, args: argparse.Namespace, problems) -> bool:
+    """Offer the new-machine first clone for an interactive, empty-root sync.
+
+    Every check here is local (stat / shutil.which / reading one JSON file):
+    no Git, no network, as invariant #9 requires of the preflight. Returns
+    True only after an explicit y/yes/是, having set ``args.allow_empty`` and,
+    when the state file still lists Known repos, ``args.rebaseline``.
+
+    Why rebaseline too: an empty local scan plus a stale Known makes every
+    known repo look "deleted locally". The bulk-missing guard normally stops
+    that, but with abort_if_local_missing_pct = 100 it does not, and the run
+    would archive them all on GitHub. Rebaseline narrows Known to what is
+    actually local (nothing) and persists it before any clone, so this path
+    can never archive. main() passes the mutated args straight to run_sync.
+    """
+    from codesync import auth, paths, state
+    from codesync.wizard import confirm_first_clone
+
+    if args.command != "sync" or getattr(args, "status", False):
+        return False
+    ac = cfg.auto_clone
+    if ac is None:
+        output.detail(
+            "配置里没有 [auto_clone]，codesync 不知道要从哪个 GitHub 账号克隆；"
+            "运行 codesync init 生成完整配置。"
+        )
+        return False
+    target = paths.expand(ac.target)
+    if not any(_same_path(target, root) for root in cfg.code_roots_expanded):
+        output.detail(
+            f"auto_clone.target（{target}）不在 code_roots 中，克隆下来的仓库不会被同步扫描到；"
+            "请先修正配置。"
+        )
+        return False
+    if getattr(args, "no_publish", False):
+        # --no-publish hides unpublished plain directories from the candidate
+        # check; recount them (scandir only) before calling this a new machine.
+        from codesync import config
+        recheck = config.project_root_problems(cfg, include_unpublished=True)
+        if not recheck:
+            output.detail(
+                "目录里有尚未发布的项目目录（--no-publish 下不计入），不像新机器，未提供首次克隆。"
+            )
+            return False
+        unreadable = [p for p in recheck if p.reason != config.NO_PROJECTS_REASON]
+        if unreadable:
+            # Root became unreadable between the two scans: uncertain, not empty.
+            output.detail("复查同步目录时出错，未提供首次克隆：")
+            for problem in unreadable:
+                output.detail(f"  - {problem.expanded}（{problem.reason}）")
+            return False
+    if not auth.gh_available():
+        output.detail("未找到 GitHub CLI（gh），无法从 GitHub 克隆；安装 gh 后重跑 codesync sync。")
+        return False
+    try:
+        sync_state = state.load_state()
+    except ValueError as exc:
+        output.detail(f"无法读取本机仓库状态，未提供首次克隆：{exc}")
+        return False
+
+    if not confirm_first_clone(cfg, problems, sync_state):
+        output.info("  未克隆。")
+        return False
+    args.allow_empty = True
+    if sync_state.get("Known"):
+        args.rebaseline = True
+    return True
+
+
+_TOP_EPILOG = """\
+常用场景：
+  日常同步（克隆、发布、提交、拉取、推送）  codesync sync
+  只看状态，不做任何修改                    codesync sync --status
+  新机器：直接运行，按提示输入 y            codesync sync
+  新机器（脚本 / 非交互环境）               codesync sync --allow-empty
+  新机器且本机留有旧仓库清单（脚本）        codesync sync --rebaseline
+  只拉取本机已有仓库                        codesync pull
+  只提交并推送本机已有仓库                  codesync push
+  把仓库移入垃圾箱（加 --local-only 不归档 GitHub）
+                                            codesync delete <名称>
+  显示配置文件位置                          codesync config-path
+
+完整参数：codesync <命令> --help 或 codesync help all
+"""
+
+_SYNC_DESCRIPTION = """\
+一条命令完成同步：自动克隆 GitHub 上的新仓库 → 发布本地新目录 → 自动提交改动
+→ pull --rebase --autostash → 更新 submodule → 推送。
+同步范围取自配置文件的 code_roots。
+
+新机器首次同步：配置的目录为空时，在交互终端直接运行 codesync sync，
+会询问是否从 GitHub 克隆，输入 y 即可；脚本里使用 --allow-empty / --rebaseline。
+"""
+
+
+def _add_worker_args(group) -> None:
+    group.add_argument(
+        "--workers", type=_positive_worker_count, default=None, metavar="N",
+        help="网络 Git 操作（pull / push / submodule）的最大并发数，覆盖 [sync].net_workers",
     )
-    p.add_argument(
-        "--version", action="store_true",
-        help="Show the current version and whether it's the latest, then exit.",
-    )
-    p.add_argument(
-        "-U", "--update",
-        action="store_true",
-        help="Upgrade codesync itself (skips if already latest; pip install --upgrade git+https://...) and exit.",
-    )
-    p.add_argument(
-        "--foreground",
-        action="store_true",
-        help="With --update: run pip synchronously so you see output live (Windows default is detached).",
-    )
-    p.add_argument(
-        "--force",
-        action="store_true",
-        help="With --update: reinstall even if already on the latest version (repair).",
+    group.add_argument(
+        "--local-workers", type=_positive_worker_count, default=None, metavar="N",
+        help="本地 Git 元数据扫描的最大并发数，覆盖 [sync].local_workers",
     )
 
-    sub = p.add_subparsers(dest="command", metavar="<command>")
+
+def _build_parser() -> argparse.ArgumentParser:
+    from codesync.cli_help import ZhArgumentParser
+
+    p = ZhArgumentParser(
+        prog="codesync",
+        description=(
+            "codesync —— 个人多机 Git 仓库同步工具；\n"
+            "同步范围取自配置文件的 code_roots，不会自动切换到当前目录。"
+        ),
+        epilog=_TOP_EPILOG,
+    )
+    general = p.add_argument_group("通用")
+    general.add_argument(
+        "--version", action="store_true",
+        help="显示当前版本以及是否为最新版，然后退出",
+    )
+    upgrade = p.add_argument_group("自升级（配合 -U/--update）")
+    upgrade.add_argument(
+        "-U", "--update",
+        action="store_true",
+        help="升级 codesync 自身（已是最新则跳过）后退出",
+    )
+    upgrade.add_argument(
+        "--foreground",
+        action="store_true",
+        help="配合 --update：在前台同步运行 pip 并实时显示输出（Windows 默认在后台升级）",
+    )
+    upgrade.add_argument(
+        "--force",
+        action="store_true",
+        help="配合 --update：即使已是最新版也重新安装（用于修复）",
+    )
+
+    sub = p.add_subparsers(dest="command", metavar="<命令>", title="命令")
 
     p_sync = sub.add_parser(
         "sync",
-        help="One-command sync: clone, publish, auto-commit, rebase-pull, push.",
+        help="一键同步：克隆、发布、自动提交、拉取（rebase）、推送",
+        description=_SYNC_DESCRIPTION,
     )
-    p_sync.add_argument(
-        "--push", action="store_true",
-        help="(deprecated no-op — push is the default since v2.3.0)",
-    )
-    p_sync.add_argument(
+    # Deprecated no-op (push is the default since v2.3.0). Kept so old scripts
+    # still parse; hidden because showing it only confuses users.
+    p_sync.add_argument("--push", action="store_true", help=argparse.SUPPRESS)
+    scope = p_sync.add_argument_group("同步范围")
+    scope.add_argument(
         "--no-push", action="store_true",
-        help="Pull only; don't push local commits (and skip DB dump).",
+        help="不推送本地提交，其余阶段照常",
     )
-    p_sync.add_argument(
+    scope.add_argument(
         "--no-publish", action="store_true",
-        help="Don't auto-publish orphan directories (mkdir-but-no-git, or no-origin).",
+        help="不自动发布孤儿目录（新建但没有 Git 的目录，或没有 origin 的仓库）",
     )
-    p_sync.add_argument(
+    scope.add_argument(
         "--no-commit", action="store_true",
-        help="Don't auto-commit before pull/rebase (default does, except [commit].skip).",
+        help="拉取前不自动提交有改动的仓库（默认会提交，[commit].skip 中的除外）",
     )
-    p_sync.add_argument("--status", action="store_true", help="Status only, no clone/publish/pull/push.")
-    p_sync.add_argument(
+    scope.add_argument(
+        "--status", action="store_true",
+        help="只读：只显示状态，不克隆、不发布、不提交、不拉取、不推送",
+    )
+    first = p_sync.add_argument_group(
+        "新机器 / 首次同步",
+        "交互终端里一般不需要这两个参数：目录为空时 codesync sync 会直接询问。\n"
+        "它们都不绕过目录有效性检查和版本门禁。",
+    )
+    first.add_argument(
         "--allow-empty", action="store_true",
-        help="Allow an existing empty configured root (e.g. first clone on a new machine).",
+        help="允许配置的同步目录为空，直接从 GitHub 首次克隆（脚本 / 非交互环境用）",
     )
-    p_sync.add_argument(
+    first.add_argument(
         "--rebaseline", action="store_true",
-        help="Treat known repos missing locally as never present on this machine "
-             "(re-clone them instead of tripping the bulk-archive guard). Keeps tombstones/trash records.",
+        help="重建本机仓库清单：把本地缺失的已知仓库视为本机从未有过，重新克隆，"
+             "不触发批量归档保护；保留删除记录、垃圾箱和删除日志",
     )
-    p_sync.add_argument(
-        "--workers", type=_positive_worker_count, default=None, metavar="N",
-        help="Max concurrent network Git operations (overrides [sync].net_workers).",
-    )
-    p_sync.add_argument(
-        "--local-workers", type=_positive_worker_count, default=None, metavar="N",
-        help="Max concurrent local Git metadata scans (overrides [sync].local_workers).",
-    )
-    p_sync.add_argument(
+    _add_worker_args(p_sync.add_argument_group("并发"))
+    p_sync.add_argument_group("输出").add_argument(
         "--problems", action="store_true",
-        help="In status output, hide clean repos and show only ones needing attention.",
+        help="状态表只显示需要处理的仓库，隐藏 clean 的仓库",
     )
 
-    for name, blurb in (
-        ("pull", "Pull the latest code for every local repo (no push, no clone, no publish)."),
-        ("push", "Commit and push every local repo (no pull — use `sync` to reconcile diverged repos)."),
+    for name, blurb, description in (
+        (
+            "pull", "只拉取本机已有仓库的最新代码（不推送、不克隆新仓库、不发布）",
+            "先自动提交有改动的仓库，再对本机已有仓库执行 pull --rebase --autostash。\n"
+            "不会克隆新仓库、发布或归档；新机器首次克隆请用 codesync sync。\n"
+            "默认仍会初始化 / 更新已有仓库的子模块（submodule update --init），\n"
+            "可在配置 [submodules] recurse = false 关闭。",
+        ),
+        (
+            "push", "只提交并推送本机已有仓库（不拉取）",
+            "先自动提交有改动的仓库，再推送有待推送提交的仓库。\n"
+            "不拉取，也不更新子模块；已分叉的仓库会被 Git 拒绝推送，\n"
+            "请用 codesync sync 收敛。\n"
+            "不会克隆新仓库、发布或归档；新机器首次克隆请用 codesync sync。",
+        ),
     ):
-        p_op = sub.add_parser(name, help=blurb)
+        p_op = sub.add_parser(name, help=blurb, description=description)
         p_op.add_argument(
             "--no-commit", action="store_true",
-            help="Don't auto-commit dirty repos first (default auto-commits, except [commit].skip).",
+            help="不先自动提交有改动的仓库（默认会提交，[commit].skip 中的除外）",
         )
-        p_op.add_argument(
-            "--workers", type=_positive_worker_count, default=None, metavar="N",
-            help="Max concurrent network Git operations (overrides [sync].net_workers).",
-        )
-        p_op.add_argument(
-            "--local-workers", type=_positive_worker_count, default=None, metavar="N",
-            help="Max concurrent local Git metadata scans (overrides [sync].local_workers).",
-        )
+        _add_worker_args(p_op)
         p_op.add_argument(
             "--problems", action="store_true",
-            help="In the closing status table, show only repos needing attention.",
+            help="结尾的状态表只显示需要处理的仓库",
         )
 
     sub.add_parser(
         "init",
-        help="Run the first-run setup wizard (gh auth + config.toml). Also triggered automatically by `sync` when no config exists.",
+        help="运行首次配置向导（gh 登录 + 生成 config.toml）",
+        description="运行首次配置向导：检测 gh 登录、读取 GitHub 用户名并生成 config.toml。\n"
+                    "没有配置文件时，codesync sync 也会自动触发。",
     )
 
     sub.add_parser(
         "fork-setup",
-        help="Scan local repos and add 'upstream' remote to forks that don't have one (backfill for forks cloned before v2.2.9).",
+        help="为本地 fork 仓库补充 upstream 远端",
+        description="扫描本地仓库，给缺少 upstream 远端的 fork 补上指向原仓库的 upstream。",
     )
 
     p_rename = sub.add_parser(
         "rename",
-        help="Rename a repo locally + on GitHub. `rename <new>` (run in the repo dir) or `rename <old> <new>`.",
+        help="同时改名本地目录和 GitHub 仓库",
+        description="同时改名本地目录和 GitHub 仓库，其他机器 sync 时会自动跟着改。\n"
+                    "  codesync rename <新名>          在仓库目录里运行，旧名取当前目录名\n"
+                    "  codesync rename <旧名> <新名>   在任意位置运行，在 code_roots 中查找旧名",
     )
     p_rename.add_argument(
         "names", nargs="+", metavar="NAME",
-        help="One name (new; old inferred from current dir) or two names (old new).",
+        help="一个名称（新名，旧名取当前目录）或两个名称（旧名 新名）",
     )
     p_rename.add_argument(
         "--local-only", action="store_true",
-        help="Rename only the local directory; leave GitHub and origin untouched.",
+        help="只改本地目录名，不动 GitHub 仓库和 origin",
     )
 
     p_delete = sub.add_parser(
         "delete",
-        help="Move a repo into local .codesync-trash and rename+archive it on GitHub.",
+        help="把仓库移入垃圾箱（本地 + GitHub 改名并归档）",
+        description="把仓库移入本地 .codesync-trash，并把 GitHub 仓库改为垃圾箱名后归档。\n"
+                    "不是永久删除：可用 codesync trash restore 恢复，\n"
+                    "用 codesync trash purge 永久清理。",
     )
     p_delete.add_argument(
         "name", nargs="?", metavar="NAME",
-        help="Immediate child name under code_roots. Omit inside the repo directory.",
+        help="code_roots 下的直接子目录名；在仓库目录里运行时可省略",
     )
     p_delete.add_argument(
         "-y", "--yes", action="store_true",
-        help="Skip the 5-second confirmation countdown.",
+        help="跳过 5 秒确认倒计时",
     )
     p_delete.add_argument(
         "--local-only", action="store_true",
-        help="Move only the local directory to trash; leave the GitHub repo live "
-             "(still reads its Repository ID so sync won't re-clone it).",
+        help="只把本地目录移入垃圾箱，不改名、不归档 GitHub 仓库；"
+             "但删除前仍会自动提交并推送本地改动"
+             "（并读取 Repository ID，防止 sync 重新克隆）",
     )
 
-    p_trash = sub.add_parser("trash", help="List, restore, or permanently purge repository trash.")
-    trash_sub = p_trash.add_subparsers(dest="trash_command", required=True)
-    trash_sub.add_parser("list", help="List local .codesync-trash entries.")
-    p_restore = trash_sub.add_parser("restore", help="Restore one trashed repo locally and on GitHub.")
-    p_restore.add_argument("name", metavar="NAME")
-    p_purge = trash_sub.add_parser("purge", help="Permanently delete one trashed repo locally and on GitHub.")
-    p_purge.add_argument("name", metavar="NAME")
-    p_purge.add_argument("-y", "--yes", action="store_true", help="Skip typed-name confirmation.")
+    p_trash = sub.add_parser(
+        "trash",
+        help="查看、恢复或永久清理仓库垃圾箱",
+        description="管理 codesync delete 产生的仓库垃圾箱。",
+    )
+    trash_sub = p_trash.add_subparsers(
+        dest="trash_command", required=True, metavar="<子命令>", title="子命令",
+    )
+    trash_sub.add_parser(
+        "list", help="列出本地 .codesync-trash 中的条目",
+        description="列出各 code_root 下 .codesync-trash 中的条目（只读，不联网）。",
+    )
+    p_restore = trash_sub.add_parser(
+        "restore", help="在本地和 GitHub 上恢复一个已删除的仓库",
+        description="把仓库从本地垃圾箱移回原位置，并在 GitHub 上取消归档、改回原名。",
+    )
+    p_restore.add_argument("name", metavar="NAME", help="要恢复的仓库原名")
+    p_purge = trash_sub.add_parser(
+        "purge", help="在本地和 GitHub 上永久删除一个垃圾箱中的仓库",
+        description="永久删除：先确认删除日志，再删除 GitHub 仓库，最后删除本地垃圾箱目录。\n"
+                    "无法撤销。",
+    )
+    p_purge.add_argument("name", metavar="NAME", help="要永久删除的仓库原名")
+    p_purge.add_argument("-y", "--yes", action="store_true", help="跳过输入仓库名的确认步骤")
 
     sub.add_parser(
         "migrate-config",
-        help="One-shot migration from V1 config.local.ps1 to TOML.",
+        help="把 V1 的 config.local.ps1 一次性迁移为 TOML 配置",
+        description="查找 V1 的 config.local.ps1，迁移成\n"
+                    "~/.config/codesync/config.toml（旧文件不动）。",
     )
 
     sub.add_parser(
         "config-path",
-        help="Print the resolved config file path and exit.",
+        help="显示配置文件路径后退出",
+        description="打印解析后的配置文件路径后退出。",
+    )
+
+    p_help = sub.add_parser(
+        "help",
+        help="显示帮助：codesync help [命令|all]",
+        description="显示帮助，不读取配置、不联网。\n"
+                    "  codesync help              总览\n"
+                    "  codesync help <命令>       某个命令的完整参数（等同 codesync <命令> --help）\n"
+                    "  codesync help trash purge  子命令的完整参数\n"
+                    "  codesync help all          一次列出全部命令和参数",
+    )
+    p_help.add_argument(
+        "topic", nargs="*", metavar="COMMAND",
+        help="要查看的命令名（可带子命令），或 all 表示全部",
     )
 
     return p
@@ -357,11 +568,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
 
+    if args.command == "help":
+        # Config-free and network-free by design (not in _CODE_ROOT_COMMANDS
+        # nor _SSH_COMMANDS), so it is handled before the runtime preflight.
+        from codesync.cli_help import print_help_command
+        return print_help_command(parser, args.topic)
+
     # This filesystem-only preflight stays before SSH setup and every repo
     # operation. A moved/unmounted root must not look like a successful empty
     # scan, nor be interpreted as remote-archive intent by a write command.
-    if not _ensure_runtime_config(args):
-        return 2
+    try:
+        if not _ensure_runtime_config(args):
+            return 2
+    except _PreflightCancelled:
+        return 130
 
     # SSH setup can reach the network; pay that cost only after the local
     # configuration has passed preflight.

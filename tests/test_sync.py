@@ -634,3 +634,39 @@ def test_push_only_run_does_not_touch_submodule_worktrees(monkeypatch, tmp_path)
     )
 
     assert sync.run_push() == 0
+
+
+def _submodule_preset(monkeypatch, tmp_path):
+    """Preset run with recurse=True and one real `.gitmodules` parent."""
+    events = _preset_events(monkeypatch, tmp_path)
+    fake_cfg = cfg_mod.Config(
+        code_roots=[],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(tmp_path)),
+        submodules=cfg_mod.SubmodulesConfig(recurse=True),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    (repo / ".gitmodules").write_text("", encoding="utf-8")
+    monkeypatch.setattr(sync.git_ops, "my_owners", lambda *a, **k: {"me"})
+    monkeypatch.setattr(sync.git_ops, "find_nested_repos", lambda *a, **k: [])
+    calls: list[list] = []
+    monkeypatch.setattr(
+        sync.git_ops, "update_submodules",
+        lambda repos, **k: calls.append(list(repos)),
+    )
+    return events, calls, repo
+
+
+def test_pull_still_initializes_submodules_by_default(monkeypatch, tmp_path):
+    """`pull` never clones new top-level repos, but `submodule update --init`
+    does fetch missing submodules; the help text promises exactly this."""
+    _events, calls, repo = _submodule_preset(monkeypatch, tmp_path)
+    assert sync.run_pull() == 0
+    assert calls == [[repo]]
+
+
+def test_push_never_updates_submodules_even_with_recurse(monkeypatch, tmp_path):
+    _events, calls, _repo = _submodule_preset(monkeypatch, tmp_path)
+    assert sync.run_push() == 0
+    assert calls == []

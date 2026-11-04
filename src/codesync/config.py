@@ -201,6 +201,11 @@ def code_root_problems(cfg: Config) -> list[CodeRootProblem]:
     return problems
 
 
+# Reason used when every configured root is readable but holds no project
+# candidate. cli matches on it to offer the new-machine first-clone prompt.
+NO_PROJECTS_REASON = "未发现可同步的项目目录"
+
+
 def project_root_problems(cfg: Config, *, include_unpublished: bool) -> list[CodeRootProblem]:
     """Cheap local preflight: require a project candidate, not a healthy Git HEAD.
 
@@ -242,7 +247,7 @@ def project_root_problems(cfg: Config, *, include_unpublished: bool) -> list[Cod
             problems.append(CodeRootProblem(configured, root, f"项目目录无法检查: {exc}"))
     if problems or found:
         return problems
-    return [CodeRootProblem(value, Path(paths.expand(value)), "未发现可同步的项目目录")
+    return [CodeRootProblem(value, Path(paths.expand(value)), NO_PROJECTS_REASON)
             for value in cfg.code_roots]
 
 

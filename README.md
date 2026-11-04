@@ -66,6 +66,26 @@ macOS Homebrew Python 和近代 Debian/Ubuntu/麒麟系统 Python 都是 PEP 668
 不变。计划任务、重定向等非交互运行不会擅自修改配置，而是返回退出码 2，并打印
 `codesync config-path` 对应的文件位置供手动处理。
 
+#### 新机器首次同步（v2.39.0）
+
+新机器上直接运行 `codesync sync` 即可。当所有配置目录都存在、可读但还没有任何项目，
+并且已配置 `[auto_clone]`、`auto_clone.target` 是其中一个 `code_roots`、已安装 `gh` 时，
+交互终端会询问：
+
+```text
+▸ 新机器首次同步
+  要从 GitHub 克隆 <owner> 的仓库到 H:\SyncRepos 吗？[y/N] y
+```
+
+只有 `y` / `yes` / `是` 会继续，回车或其他输入回到上面的目录修复流程；按 Ctrl+C 直接退出。继续后仍有版本检查
+和安全倒计时。若本机留有旧的仓库清单（`known-repos.json` 中仍有仓库名），提示会显示数量并说明
+“盘没挂载请选 N”；选 y 时自动按 `--rebaseline` 处理，保证本轮不会归档 GitHub 上的任何仓库。
+`pull` / `push` 只处理本机已有仓库，不会克隆新仓库；新机器请先运行 `codesync sync`。
+`pull` 默认仍会初始化 / 更新已有仓库的子模块（`[submodules] recurse = false` 可关）；`push` 不拉取，
+也不碰子模块。
+
+脚本、计划任务等非交互环境不会询问，可显式使用下面两个参数：
+
 新机器确实需要向空目录首次克隆时，显式使用 `codesync sync --allow-empty`。
 这只允许“目录存在但没有项目”，不会绕过路径有效性或写操作版本检查。
 若新机器 / 新盘带着旧 `known-repos.json`，使用 `codesync sync --rebaseline`：只从 Known
@@ -198,6 +218,17 @@ stash 仍可独立存在。若 stash 仍有当前 `HEAD` 不同或不存在的�
 
 ## 用法
 
+全部命令和参数都有中文说明：
+
+```bash
+codesync help                  # 总览：全部命令 + 常用场景
+codesync help sync             # 某个命令的完整参数（等同 codesync sync --help）
+codesync help trash purge      # 子命令的完整参数
+codesync help all              # 一次列出全部命令和参数
+```
+
+参数必须写全称：v2.39.0 起不再接受前缀缩写（例如 `--wor 3` 不再被当成 `--workers 3`）。
+
 ```bash
 codesync sync                  # 一条命令做完：clone 缺失 + 发布孤儿 + 自动 commit + rebase pull + push
 codesync sync --no-push        # 不执行 push
@@ -217,7 +248,7 @@ codesync fork-setup            # 给所有本地 fork 自动配 upstream remote�
 codesync rename foo bar        # 本地目录 + GitHub repo 一起改名
 codesync rename bar --local-only   # 只改本地目录名，GitHub 和 origin 不动
 codesync delete foo            # 本地完整目录 + GitHub repo 一起移入垃圾箱
-codesync delete foo --local-only   # 只把本地目录移入垃圾箱，GitHub repo 保持存活
+codesync delete foo --local-only   # 只把本地目录移入垃圾箱，GitHub repo 不改名不归档（删除前仍会提交并推送）
 codesync trash list            # 查看本机 .codesync-trash
 codesync trash restore foo     # 本地和 GitHub 一起恢复
 codesync trash purge foo       # 输入名称确认后先写删除日志，再永久清理本地和 GitHub 垃圾

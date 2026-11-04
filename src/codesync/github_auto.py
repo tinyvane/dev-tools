@@ -562,7 +562,7 @@ def _sole_matching_nested_repo(
 
 def _prompt_rebaseline() -> bool:
     try:
-        return input("是否重建本机 baseline 并继续 clone？[y/N] ").strip().lower() in {"y", "yes", "是"}
+        return input("是否按新机器首次同步处理（重建本机仓库清单）并继续克隆？[y/N] ").strip().lower() in {"y", "yes", "是"}
     except (EOFError, KeyboardInterrupt):
         print()
         return False
@@ -727,12 +727,12 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
     missing_for_archive: list[str] = []
 
     if rebaseline and degraded:
-        output.warn("本地 origin 扫描退化，不重建 baseline；按普通 degraded 流程继续，known 只增不减。")
+        output.warn("本地 origin 扫描退化，不重建 baseline（本机仓库清单）；按普通 degraded 流程继续，known 只增不减。")
         rebaseline = False
 
     if first_run:
         if rebaseline:
-            output.detail("已是首次运行，无需重建 baseline。")
+            output.detail("已是首次运行，无需重建 baseline（本机仓库清单）。")
         output.detail("首次运行（无 state 文件），建立 baseline，不做破坏性操作")
         to_clone = [n for n in active_managed
                     if n.lower() not in local_fold
@@ -860,7 +860,7 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
                         )
                         if interactive:
                             output.detail(
-                                "输入 y：只从 Known 移除本地缺失名字，保留 tombstone / 垃圾箱 / "
+                                "输入 y（新机器首次同步 / 重建本机仓库清单）：只从 Known 移除本地缺失名字，保留 tombstone / 垃圾箱 / "
                                 "删除日志记录，本轮按现有排除规则 clone 它们，不归档任何 repo。"
                             )
                             output.detail("默认 N：退出，不做任何改动；请检查 code_roots / 盘符。")
@@ -869,7 +869,7 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
                                 continue
                         output.detail(
                             "确认 code_roots 指向正确的盘、确实是新机器 / 新盘后，"
-                            "可运行 codesync sync --rebaseline 重建本机 baseline；"
+                            "可运行 codesync sync --rebaseline（新机器首次同步 / 重建本机仓库清单）；"
                             "只重置 Known 中缺失的名字，保留其他状态（tombstone / 垃圾箱 / 删除日志记录）。"
                         )
                         raise SystemExit(

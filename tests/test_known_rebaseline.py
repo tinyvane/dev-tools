@@ -293,3 +293,22 @@ def test_declined_prompt_persists_nothing(harness, monkeypatch):
     with pytest.raises(SystemExit):
         _run(harness, interactive=True)
     assert writes == []
+
+
+def _run_pct100(harness, **kwargs):
+    ac = _ac(harness["tmp"], abort_if_local_missing_pct=100)
+    return ga.run(ac, [harness["tmp"]], push=True, auto_migrate=False, **kwargs)
+
+
+def test_empty_local_stale_known_pct100_would_bulk_archive_without_rebaseline(harness):
+    """Why the new-machine prompt implies --rebaseline when Known is non-empty."""
+    _stale_known_machine(harness, known=NAMES, local=[])
+    _run_pct100(harness)
+    assert sorted(harness["remote_trashed"]) == NAMES
+
+
+def test_empty_local_stale_known_pct100_rebaseline_never_archives(harness):
+    _stale_known_machine(harness, known=NAMES, local=[])
+    _run_pct100(harness, rebaseline=True)
+    assert harness["remote_trashed"] == []
+    assert sorted(harness["cloned"]) == NAMES

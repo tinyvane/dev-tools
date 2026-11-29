@@ -27,7 +27,7 @@ import re
 import time
 from pathlib import Path
 
-from codesync import auth, git_ops, output, paths, proc
+from codesync import auth, git_ops, output, paths, proc, state as state_mod
 from codesync.remote_url import parse_github_remote, parse_remote_location
 
 
@@ -277,7 +277,10 @@ def _ahead_count(repo: Path) -> int:
         return 0
 
 
-def _local_only_rename(repo: Path, new: str, why: str, projects: Path | None) -> int:
+def _local_only_rename(
+    repo: Path, new: str, why: str, projects: Path | None,
+    *, mark_local_only_state: bool = False,
+) -> int:
     """Rename just the local directory (no remote coordination)."""
     output.detail(why)
     output.info(f"  5 秒后将本地目录改名为 {new}（Ctrl+C 取消）...")
@@ -289,11 +292,24 @@ def _local_only_rename(repo: Path, new: str, why: str, projects: Path | None) ->
         output.info("已取消。")
         return 1
     old_abs = str(repo)
+    old_resolved = str(repo.resolve())
     new_path = repo.parent / new
     ok, msg = _move_dir(repo, new_path)
     if not ok:
         output.err(msg)
         return 1
+    if mark_local_only_state and paths.known_repos_file().exists():
+        new_resolved = str(new_path.resolve())
+
+        def mark_state(s: dict) -> None:
+            for rec in s.get("Repositories", {}).values():
+                if isinstance(rec, dict) and os.path.normcase(str(rec.get("path", ""))) == os.path.normcase(old_resolved):
+                    rec["path"] = new_resolved
+                    rec["local_only_rename"] = True
+        try:
+            state_mod.update_state(mark_state)
+        except (OSError, ValueError, TimeoutError):
+            pass
     output.good(f"本地目录已改名: {repo.name} → {new}")
     if projects:
         _rename_claude_project(projects, old_abs, str(new_path))
@@ -358,6 +374,7 @@ def rename_repo(names: list[str], *, local_only: bool = False) -> int:
             repo, new,
             "--local-only：只改本地目录名，GitHub 和 origin 保持不变。",
             projects,
+            mark_local_only_state=True,
         )
 
     # No .git → a not-yet-published orphan: local rename only.
@@ -413,6 +430,7 @@ def rename_repo(names: list[str], *, local_only: bool = False) -> int:
 
     # 2. Local directory move.
     old_abs = str(repo)
+    old_resolved = str(repo.resolve())
     new_path = repo.parent / new
     ok, msg = _move_dir(repo, new_path)
     if not ok:
@@ -426,6 +444,45 @@ def rename_repo(names: list[str], *, local_only: bool = False) -> int:
     if not ok:
         output.warn(f"origin 更新失败（旧 URL 仍可经重定向工作）: {msg}")
     output.good(f"本地: {repo} → {new_path}（origin → {new_url}）")
+
+    # 3b. Immediately synchronize `known-repos.json` (`Known` + `Repositories`)
+    # so a brand-new repo reusing `oldname` before this machine's next `sync`
+    # can never be mistaken for a local deletion and archived.
+    if paths.known_repos_file().exists():
+        new_resolved = str(new_path.resolve())
+
+        def sync_renamed_state(s: dict) -> None:
+            known_list = list(s.get("Known") or [])
+            updated_known = [
+                new if str(k).casefold() == oldname.casefold() else k
+                for k in known_list
+            ]
+            # Deduplicate preserving case-folded uniqueness.
+            dedup: list[str] = []
+            seen_fold: set[str] = set()
+            for item in updated_known:
+                f = str(item).casefold()
+                if f not in seen_fold:
+                    seen_fold.add(f)
+                    dedup.append(item)
+            s["Known"] = dedup
+            for rec in s.get("Repositories", {}).values():
+                if not isinstance(rec, dict):
+                    continue
+                if (
+                    os.path.normcase(str(rec.get("path", ""))) == os.path.normcase(old_resolved)
+                    or (
+                        str(rec.get("owner", "")).casefold() == owner.casefold()
+                        and str(rec.get("name", "")).casefold() == oldname.casefold()
+                    )
+                ):
+                    rec["name"] = new
+                    rec["path"] = new_resolved
+                    rec.pop("local_only_rename", None)
+        try:
+            state_mod.update_state(sync_renamed_state)
+        except (OSError, ValueError, TimeoutError) as exc:
+            output.warn(f"本地状态文件暂未同步新名称（下次 sync 自动对齐）: {exc}")
 
     # 4. Follow the move with the Claude conversation dir (best-effort).
     if projects:
@@ -488,3 +545,97 @@ def detect_and_migrate(
         migrations.append((oldname, canonical))
         output.good(f"改名迁移: {oldname} → {canonical}  ({new_path})")
     return migrations
+
+
+def detect_explorer_renames(
+    local_owned: dict[str, Path],
+    active: dict[str, str],
+    all_owned_by_name: dict[str, dict],
+    sync_state: dict,
+    owner: str,
+    *,
+    claude_projects: Path | None = None,
+) -> list[tuple[str, str]]:
+    """Propagate direct Explorer/Finder folder renames to GitHub.
+
+    Fires ONLY when:
+      1. `oldname` is currently active on GitHub with `repo_id`;
+      2. `sync_state["Repositories"][repo_id]` previously recorded `name == oldname`
+         at a directory whose basename was `oldname`, and `local_only_rename` is NOT set;
+      3. That old directory path no longer exists, while `local_owned[oldname]` now
+         lives at a sibling directory `new_dir` (`new_dir.name != oldname`) in the
+         same `code_root`;
+      4. `new_dir.name` is a valid GitHub repo name and does not collide with any
+         existing repo under `owner`.
+    """
+    propagated: list[tuple[str, str]] = []
+    repos_map = sync_state.get("Repositories") or {}
+    existing_fold = {k.casefold() for k in all_owned_by_name}
+
+    for oldname, current_path in list(local_owned.items()):
+        newname = current_path.name
+        if newname == oldname or not _valid_name(newname):
+            continue
+        if oldname not in active:
+            continue
+        if newname.casefold() in existing_fold and newname.casefold() != oldname.casefold():
+            continue
+
+        remote = all_owned_by_name.get(oldname.casefold())
+        repo_id = str((remote or {}).get("id") or "")
+        if not repo_id:
+            continue
+        recorded = repos_map.get(repo_id)
+        if not isinstance(recorded, dict) or recorded.get("local_only_rename"):
+            continue
+        rec_name = str(recorded.get("name") or "")
+        rec_path_raw = str(recorded.get("path") or "")
+        if not rec_name or not rec_path_raw:
+            continue
+        rec_path = Path(rec_path_raw)
+        if rec_name.casefold() != oldname.casefold() or rec_path.name.casefold() != oldname.casefold():
+            continue
+        # Old path must be gone (unless case-only rename on case-insensitive FS).
+        if newname.casefold() != oldname.casefold() and rec_path.exists():
+            continue
+        try:
+            if rec_path.parent.resolve() != current_path.parent.resolve():
+                continue
+        except OSError:
+            continue
+
+        ok, msg = _gh_repo_rename(owner, oldname, newname)
+        if not ok:
+            output.warn(f"检测到目录改名 {oldname} → {newname}，但 GitHub 同步改名失败: {msg}")
+            continue
+
+        new_url = _gh_new_ssh_url(owner, newname) or _GH_SSH.format(owner=owner, name=newname)
+        ok_url, msg_url = _set_origin(current_path, new_url)
+        if not ok_url:
+            output.warn(f"目录改名后更新 origin 失败: {msg_url}")
+
+        # Update in-memory maps so this same run sees the renamed identity cleanly.
+        active.pop(oldname, None)
+        active[newname] = new_url
+        if remote is not None:
+            all_owned_by_name.pop(oldname.casefold(), None)
+            remote["name"] = newname
+            remote["sshUrl"] = new_url
+            all_owned_by_name[newname.casefold()] = remote
+        existing_fold.discard(oldname.casefold())
+        existing_fold.add(newname.casefold())
+
+        recorded["name"] = newname
+        recorded["path"] = str(current_path.resolve())
+        sync_state["Known"] = [
+            newname if str(k).casefold() == oldname.casefold() else k
+            for k in (sync_state.get("Known") or [])
+        ]
+
+        if claude_projects:
+            _rename_claude_project(claude_projects, str(rec_path), str(current_path))
+
+        propagated.append((oldname, newname))
+        output.good(f"检测到本地目录改名并已同步 GitHub: {oldname} → {newname}")
+
+    return propagated

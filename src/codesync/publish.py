@@ -30,7 +30,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from codesync import auth, followups, git_ops, output, proc, reserved_names
+from codesync import auth, followups, git_ops, ignore_rules, output, proc, reserved_names
 
 
 # Direct children of code_roots that look like build / venv / cache artifacts.
@@ -103,15 +103,18 @@ class OrphanCandidate:
     has_git: bool          # True if .git/ already exists (skip `git init`)
     reason: str             # human-readable summary for the listing
     has_commits: bool = False  # True if the repo already has >=1 commit (skip init-commit)
+    is_empty: bool = False     # True if directory currently holds zero files/subdirs
 
 
 def _orphan_directories(
     code_roots: list[Path], skip: set[str], *,
     exclude_paths: set[Path] | None = None,
+    include_empty: bool = False,
 ) -> Iterator[Path]:
     """Shared filtering for candidates and reserved-name-only diagnostics."""
     seen: set[Path] = set()
     excluded: set[Path] = set()
+    skip_folded = {s.casefold() for s in skip}
     for path in exclude_paths or set():
         try:
             excluded.add(path.resolve())
@@ -122,6 +125,7 @@ def _orphan_directories(
     for root in code_roots:
         if not root.exists() or not root.is_dir():
             continue
+        root_ignore = ignore_rules.read_root_ignore(root)
         try:
             entries = list(root.iterdir())
         except OSError:
@@ -131,7 +135,9 @@ def _orphan_directories(
                 continue
             if entry.name.startswith("."):
                 continue
-            if entry.name in NEVER_PUBLISH_NAMES or entry.name in skip:
+            if (entry.name in NEVER_PUBLISH_NAMES
+                    or entry.name.casefold() in skip_folded
+                    or root_ignore.matches(entry.name)):
                 continue
             try:
                 resolved = entry.resolve()
@@ -142,11 +148,11 @@ def _orphan_directories(
             if resolved in seen:
                 continue
             seen.add(resolved)
-            # Empty (or only-dotfile-and-empty) dir → nothing to commit later.
             try:
-                if not any(entry.iterdir()):
-                    continue
+                has_any = any(entry.iterdir())
             except OSError:
+                continue
+            if not has_any and not include_empty:
                 continue
 
             yield entry
@@ -155,10 +161,13 @@ def _orphan_directories(
 def find_orphan_candidates(
     code_roots: list[Path], skip: set[str], *,
     exclude_paths: set[Path] | None = None,
+    include_empty: bool = False,
 ) -> list[OrphanCandidate]:
     """Scan code_roots one level deep for publishable orphans. See module docstring."""
     candidates: list[OrphanCandidate] = []
-    for entry in _orphan_directories(code_roots, skip, exclude_paths=exclude_paths):
+    for entry in _orphan_directories(
+        code_roots, skip, exclude_paths=exclude_paths, include_empty=include_empty,
+    ):
         if (reserved_names.applies() and not (entry / ".git").exists()
                 and reserved_names.only_reserved(entry)):
             continue
@@ -178,16 +187,19 @@ def find_orphan_candidates(
             commits = _has_commits(entry)
             if commits is None:
                 continue  # retry next run rather than guess this has no commits
+            is_empty_worktree = not any(c.name != ".git" for c in entry.iterdir())
             reason = ("git repo without origin remote" if commits
                       else "git init'd but no commits yet")
             candidates.append(OrphanCandidate(
                 path=entry, name=entry.name, has_git=True,
-                has_commits=commits, reason=reason,
+                has_commits=commits, is_empty=is_empty_worktree, reason=reason,
             ))
         else:
+            is_empty_dir = not any(entry.iterdir())
+            reason = "empty directory" if is_empty_dir else "directory without .git/"
             candidates.append(OrphanCandidate(
                 path=entry, name=entry.name, has_git=False,
-                has_commits=False, reason="directory without .git/",
+                has_commits=False, is_empty=is_empty_dir, reason=reason,
             ))
     return candidates
 
@@ -243,7 +255,9 @@ def _oversized_files(repo_dir: Path) -> list[tuple[Path, int]]:
     return sorted(found, key=lambda item: item[1], reverse=True)
 
 
-def publish_one(candidate: OrphanCandidate, owner: str) -> tuple[bool, str]:
+def publish_one(
+    candidate: OrphanCandidate, owner: str, *, shadow_mode: bool = False,
+) -> tuple[bool, str]:
     """Run the full publish flow for one candidate. Returns (success, message)."""
     repo_dir = candidate.path
     name = candidate.name
@@ -281,50 +295,80 @@ def publish_one(candidate: OrphanCandidate, owner: str) -> tuple[bool, str]:
     # treatment as a bare directory — `gh repo create --source=. --push` requires
     # at least one commit to push, otherwise it half-creates an empty remote.
     if not candidate.has_commits:
-        # Drop a default .gitignore (secrets + cruft) BEFORE `git add .`, so a
-        # stray .env / *.pem / id_rsa doesn't get swept into the first commit.
-        # Only when the dir has none of its own — never clobber a user .gitignore.
-        gitignore = repo_dir / ".gitignore"
-        if not gitignore.exists():
-            try:
-                gitignore.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
-                output.detail(f"[{name}] 写入默认 .gitignore（含敏感文件列表）")
-            except OSError as e:
-                return False, f"写 .gitignore 失败: {e}"
-
-        # git init only if there's no .git yet (a 0-commit repo already has .git).
-        if not candidate.has_git:
+        if shadow_mode or candidate.is_empty:
+            # v2.40+: Zero-file-pollution initialization!
+            # Create an `--allow-empty` root commit without dropping an unasked-for
+            # `.gitignore` into the user's folder. Empty folders stay 100% empty on
+            # every machine; non-empty folders sync their files via Shadow WIP in
+            # the very same run while preserving uncommitted draft highlights.
+            if not candidate.has_git:
+                r = proc.run(
+                    ["git", "-C", str(repo_dir), "init", "-b", "main"],
+                    timeout=proc.T_QUICK,
+                )
+                if r.returncode != 0:
+                    return False, f"git init 失败: {r.stderr.strip() or r.stdout.strip()}"
             r = proc.run(
-                ["git", "-C", str(repo_dir), "init", "-b", "main"],
-                timeout=proc.T_QUICK,
+                ["git", "-C", str(repo_dir), "commit", "--allow-empty", "-m", "chore: init repository"],
+                timeout=proc.T_LOCAL,
             )
             if r.returncode != 0:
-                return False, f"git init 失败: {r.stderr.strip() or r.stdout.strip()}"
+                r = proc.run(
+                    [
+                        "git", "-C", str(repo_dir),
+                        "-c", "user.name=codesync",
+                        "-c", "user.email=codesync@noreply.local",
+                        "commit", "--allow-empty", "-m", "chore: init repository",
+                    ],
+                    timeout=proc.T_LOCAL,
+                )
+            if r.returncode != 0:
+                return False, f"git commit 失败: {r.stderr.strip() or r.stdout.strip()}"
+        else:
+            # Drop a default .gitignore (secrets + cruft) BEFORE `git add .`, so a
+            # stray .env / *.pem / id_rsa doesn't get swept into the first commit.
+            # Only when the dir has none of its own — never clobber a user .gitignore.
+            gitignore = repo_dir / ".gitignore"
+            if not gitignore.exists():
+                try:
+                    gitignore.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
+                    output.detail(f"[{name}] 写入默认 .gitignore（含敏感文件列表）")
+                except OSError as e:
+                    return False, f"写 .gitignore 失败: {e}"
 
-        r = proc.run(
-            ["git", "-C", str(repo_dir), "add", ".",
-             *(f":(exclude,literal){path.relative_to(repo_dir).as_posix()}" for path in reserved)],
-            timeout=proc.T_LOCAL,
-        )
-        if r.returncode != 0:
-            return False, f"git add 失败: {r.stderr.strip() or r.stdout.strip()}"
-        # If `git add .` staged nothing (e.g., only .gitignore matched), commit would fail.
-        # diff --cached --quiet exits 0 when nothing is staged.
-        r = proc.run(
-            ["git", "-C", str(repo_dir), "diff", "--cached", "--quiet"],
-            timeout=proc.T_QUICK,
-            capture=False,
-        )
-        if proc.timed_out(r) or r.returncode in {proc.NOTFOUND_RC, proc.OSERR_RC}:
-            return False, "无法确认暂存状态"
-        if r.returncode == 0:
-            return False, "无可提交内容（git add . 没暂存任何文件）"
-        r = proc.run(
-            ["git", "-C", str(repo_dir), "commit", "-m", "Initial commit"],
-            timeout=proc.T_LOCAL,
-        )
-        if r.returncode != 0:
-            return False, f"git commit 失败: {r.stderr.strip() or r.stdout.strip()}"
+            # git init only if there's no .git yet (a 0-commit repo already has .git).
+            if not candidate.has_git:
+                r = proc.run(
+                    ["git", "-C", str(repo_dir), "init", "-b", "main"],
+                    timeout=proc.T_QUICK,
+                )
+                if r.returncode != 0:
+                    return False, f"git init 失败: {r.stderr.strip() or r.stdout.strip()}"
+
+            r = proc.run(
+                ["git", "-C", str(repo_dir), "add", ".",
+                 *(f":(exclude,literal){path.relative_to(repo_dir).as_posix()}" for path in reserved)],
+                timeout=proc.T_LOCAL,
+            )
+            if r.returncode != 0:
+                return False, f"git add 失败: {r.stderr.strip() or r.stdout.strip()}"
+            # If `git add .` staged nothing (e.g., only .gitignore matched), commit would fail.
+            # diff --cached --quiet exits 0 when nothing is staged.
+            r = proc.run(
+                ["git", "-C", str(repo_dir), "diff", "--cached", "--quiet"],
+                timeout=proc.T_QUICK,
+                capture=False,
+            )
+            if proc.timed_out(r) or r.returncode in {proc.NOTFOUND_RC, proc.OSERR_RC}:
+                return False, "无法确认暂存状态"
+            if r.returncode == 0:
+                return False, "无可提交内容（git add . 没暂存任何文件）"
+            r = proc.run(
+                ["git", "-C", str(repo_dir), "commit", "-m", "Initial commit"],
+                timeout=proc.T_LOCAL,
+            )
+            if r.returncode != 0:
+                return False, f"git commit 失败: {r.stderr.strip() or r.stdout.strip()}"
 
     # `gh repo create --source=. --remote=origin --push` does add remote + push in one shot.
     r = proc.run(
@@ -337,23 +381,27 @@ def publish_one(candidate: OrphanCandidate, owner: str) -> tuple[bool, str]:
     return True, f"{owner}/{name} (private)"
 
 
-def publish_orphans(cfg, *, exclude_paths: set[Path] | None = None) -> int:
+def publish_orphans(
+    cfg, *, exclude_paths: set[Path] | None = None, quiet_confirm: bool = False,
+) -> int:
     """Entry point called from sync.run_sync().
 
     Detects orphans, prints them, runs the safety countdown (unless config says
     skip), then publishes each. Returns count of successful publishes.
-
-    Bails to 0 (cleanly, no error) if:
-        - No candidates
-        - gh CLI missing or not authed
-        - Owner can't be derived from config or gh
     """
     publish_cfg = getattr(cfg, "publish", None)
     skip_names: set[str] = set(publish_cfg.skip) if publish_cfg else set()
-    skip_confirmation: bool = bool(publish_cfg.skip_confirmation) if publish_cfg else False
+    skip_confirmation: bool = (
+        quiet_confirm or (bool(publish_cfg.skip_confirmation) if publish_cfg else True)
+    )
+    allow_empty = bool(publish_cfg.allow_empty_dirs) if publish_cfg else True
+    commit_cfg = getattr(cfg, "commit", None)
+    shadow_mode = (commit_cfg is None) or (commit_cfg.mode == "shadow")
 
     candidates = find_orphan_candidates(
-        cfg.code_roots_expanded, skip_names, exclude_paths=exclude_paths,
+        cfg.code_roots_expanded, skip_names,
+        exclude_paths=exclude_paths,
+        include_empty=allow_empty,
     )
     if reserved_names.applies():
         for directory in _orphan_directories(
@@ -369,7 +417,9 @@ def publish_orphans(cfg, *, exclude_paths: set[Path] | None = None) -> int:
 
     output.section(f"发布本地孤儿目录 ({len(candidates)})")
     for c in candidates:
-        if not c.has_git:
+        if c.is_empty:
+            marker = "[init empty]"
+        elif not c.has_git:
             marker = "[init+push]"
         elif not c.has_commits:
             marker = "[commit+push]"
@@ -404,7 +454,7 @@ def publish_orphans(cfg, *, exclude_paths: set[Path] | None = None) -> int:
     success = 0
     for c in candidates:
         output.detail(f"[{c.name}] publishing...")
-        ok, msg = publish_one(c, owner)
+        ok, msg = publish_one(c, owner, shadow_mode=shadow_mode)
         if ok:
             output.good(f"[{c.name}] ✓ {msg}")
             success += 1

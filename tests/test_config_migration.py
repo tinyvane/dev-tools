@@ -360,7 +360,7 @@ def test_sync_config_absent_uses_defaults(monkeypatch, tmp_path) -> None:
     assert loaded.sync is not None
     assert loaded.sync.net_workers is None
     assert loaded.sync.local_workers is None
-    assert loaded.sync.countdown_seconds == 10
+    assert loaded.sync.countdown_seconds == 0
     assert loaded.sync.ssh_multiplex is True
     assert loaded.sync.github_known_hosts is True
     assert loaded.sync.stall_bytes_per_sec == 1000
@@ -457,7 +457,7 @@ def test_invalid_sync_countdown_warns_and_falls_back(
 
     loaded = load()
 
-    assert loaded.sync.countdown_seconds == 10
+    assert loaded.sync.countdown_seconds == 0
     assert "[sync].countdown_seconds" in capsys.readouterr().out
 
 

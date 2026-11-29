@@ -121,6 +121,8 @@ class ResolutionContext:
     pushable_repos: frozenset[Path] = frozenset()
     commit_skipped_repos: frozenset[Path] = frozenset()
     auto_commit_enabled: bool = True
+    shadow_mode: bool = False
+    wip_synced_repos: frozenset[Path] = frozenset()
     pull_enabled: bool = True
     push_enabled: bool = True
     pull_failed_repos: frozenset[Path] = frozenset()
@@ -554,7 +556,7 @@ NAME_WIDTH = 36       # truncate longer names; pads shorter
 SUBJECT_WIDTH = 50
 
 
-def _render_row(s: RepoStatus) -> str:
+def _render_row(s: RepoStatus, *, wip_synced: bool = False) -> str:
     label = pad_visual(s.label, LABEL_WIDTH)
     name = pad_visual(truncate_visual(s.name, NAME_WIDTH), NAME_WIDTH)
     branch = pad_visual(truncate_visual(s.branch, BRANCH_WIDTH), BRANCH_WIDTH)
@@ -562,6 +564,8 @@ def _render_row(s: RepoStatus) -> str:
     when = s.last_relative
 
     suffix_bits = []
+    if wip_synced:
+        suffix_bits.append(output.hilite("+wip-synced", "cyan"))
     if s.stashed and not s.label.startswith("stash"):
         suffix_bits.append("+stash")
     if s.no_upstream and s.label != "no upstream":
@@ -657,10 +661,17 @@ def _resolution_notes(
     if item.dirty or item.untracked:
         if not pushable:
             notes.append("需人工：这是第三方 pull-only 仓库，只拉取，不替你提交或推送本地改动。")
+        elif repo in context.wip_synced_repos:
+            notes.append(
+                "草稿已同步：已通过影子快照（refs/codesync/wip）同步到远端，保留本地未提交编辑现场；"
+                "功能完成后再手动 git commit。"
+            )
         elif skipped:
             notes.append("按配置保留：[commit].skip 主动禁止了这个仓库的自动提交。")
         elif not context.auto_commit_enabled:
             notes.append(f"按本轮参数保留：{context.command} 未启用自动提交。")
+        elif context.shadow_mode:
+            notes.append(f"需复查：{phase}影子快照尚未完成同步；查看上方错误或超大文件提示。")
         else:
             notes.append(f"需复查：{phase}已尝试自动提交但仍有改动；查看上方失败信息或新产生的文件。")
 
@@ -881,7 +892,8 @@ def print_status(
             output.good("全部 clean，无需关注。")
             return
 
-    for _, item in entries:
-        output.info(_render_row(item))
+    wip_synced = resolution.wip_synced_repos if resolution is not None else frozenset()
+    for repo, item in entries:
+        output.info(_render_row(item, wip_synced=(repo in wip_synced)))
 
     _print_resolution_guidance(entries, resolution, max_workers=max_workers)

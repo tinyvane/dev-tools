@@ -4,7 +4,7 @@
 
 个人开发工具合集，目前包含两个职责独立的安装包：
 
-- `codesync`：同步所有 Git repo（pull/push）、自动 clone GitHub 新 repo、递归同步嵌套 repo/submodule。
+- `codesync`：类 Dropbox 零感多机 Git 仓库群同步工具（Shadow WIP 影子同步未提交草稿、自动发布空/非空目录、同步根目录散落文件、递归同步嵌套 repo/submodule、跨平台开机后台守护）。
 - `portablecodex`：在 Windows 本机 C: fallback 与移动盘 V: 共享 Codex 工作区之间安全引导和切换。
 
 `portablecodex` 0.1.2 的 `codexv` 可自动登记经过 OpenAI 签名验证的 CLI 稳定版升级，
@@ -230,18 +230,23 @@ codesync help all              # 一次列出全部命令和参数
 参数必须写全称：v2.39.0 起不再接受前缀缩写（例如 `--wor 3` 不再被当成 `--workers 3`）。
 
 ```bash
-codesync sync                  # 一条命令做完：clone 缺失 + 发布孤儿 + 自动 commit + rebase pull + push
+codesync sync                  # 一条命令做完：clone 缺失 + 发布新目录（含空目录）+ 影子同步未提交草稿 + pull + push
+codesync sync --commit         # 单次强制把脏工作区打包为正式 Git commit（覆盖默认 shadow 影子同步）
 codesync sync --no-push        # 不执行 push
 codesync sync --no-publish     # 跳过"自动发布本地孤儿目录"步骤
-codesync sync --no-commit      # 跳过"自动提交脏 repo"步骤
+codesync sync --no-commit      # 不同步未提交工作区草稿，也不自动生成提交
 codesync sync --status         # 只看 repo 状态，不操作
 codesync sync --status --problems  # 只显示需要关注的 repo（隐藏 clean）
 codesync sync --workers 4      # 覆盖网络 Git 并发数
 codesync sync --local-workers 16  # 覆盖本地元数据扫描并发数
 
-codesync pull                  # 只拉：自动 commit + rebase pull，不 push / 不 clone / 不发布
-codesync push                  # 只推：自动 commit + push，不 pull
-codesync pull --no-commit      # 不自动提交脏 repo（pull / push 都支持）
+codesync daemon install        # 注册开机后台自启 + 锁屏自动快推钩子并立即启动
+codesync daemon status         # 查看守护进程、锁屏钩子状态、最近心跳与防抖队列
+codesync daemon uninstall      # 停止并移除开机自启与锁屏守护任务
+
+codesync pull                  # 只拉：拉取远端正式提交与影子草稿，不 push / 不 clone / 不发布
+codesync push                  # 只推：上传影子草稿与待推送提交，不 pull
+codesync pull --no-commit      # 不处理脏工作区草稿（pull / push 都支持）
 
 codesync init                  # 重新跑首次配置向导（gh 自动检测 + 写 TOML）
 codesync fork-setup            # 给所有本地 fork 自动配 upstream remote（一次性 backfill）

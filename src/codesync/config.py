@@ -41,18 +41,21 @@ class PublishConfig:
     """Controls `codesync sync`'s auto-publish step (v2.3.0+).
     See src/codesync/publish.py for the orphan-publishing flow."""
     skip: list[str] = field(default_factory=list)        # dir names to never publish
-    skip_confirmation: bool = False                      # true → no 5-sec countdown
+    skip_confirmation: bool = True                       # true → immediate (no 5-sec countdown)
+    allow_empty_dirs: bool = True                        # v2.40+: sync empty top-level dirs too
 
 
 @dataclass
 class CommitConfig:
-    """Controls `codesync sync`'s auto-commit step (v2.4.0+).
-    When enabled, dirty repos get `git add -A` + commit before pull/rebase, so
-    local work is recorded before history changes and syncs without a manual
-    commit. Default skip includes 'dev-tools' (the codesync source repo) since
-    its history is curated/released."""
+    """Controls how uncommitted working-tree changes are synced.
+
+    v2.40.0+: ``mode = 'shadow'`` (default) transports uncommitted drafts via
+    hidden ``refs/codesync/wip/*`` snapshots without advancing ``HEAD`` or
+    polluting branch history. ``mode = 'commit'`` preserves legacy
+    ``chore: auto-commit`` commits on the checked-out branch."""
     enabled: bool = True
     skip: list[str] = field(default_factory=lambda: ["dev-tools"])
+    mode: str = "shadow"
 
 
 @dataclass
@@ -103,7 +106,7 @@ class SyncConfig:
     """Controls sync transport safeguards, countdown and concurrency."""
     net_workers: int | None = None
     local_workers: int | None = None
-    countdown_seconds: int = 10
+    countdown_seconds: int = 0
     ssh_multiplex: bool = True
     github_known_hosts: bool = True
     stall_bytes_per_sec: int = 1000
@@ -131,6 +134,17 @@ class UpdateConfig:
 
 
 @dataclass
+class DaemonConfig:
+    """Controls the cross-platform background zero-sense sync daemon (v2.40.0+)."""
+    poll_seconds: int = 15
+    debounce_seconds: int = 180
+    remote_interval_seconds: int = 600
+    archive_on_delete: bool = False
+    sync_root_files: bool = True
+    notifications: bool = True
+
+
+@dataclass
 class Config:
     code_roots: list[str] = field(default_factory=list)
     auto_clone: AutoCloneConfig | None = None
@@ -142,6 +156,7 @@ class Config:
     submodules: SubmodulesConfig | None = None
     sync: SyncConfig | None = None
     context: ContextConfig | None = None
+    daemon: DaemonConfig | None = None
 
     @property
     def code_roots_expanded(self) -> list[Path]:
@@ -280,7 +295,7 @@ code_roots = [
 # if you keep it but leave both fields default.
 # [publish]
 # skip              = []        # dir names to never publish (e.g., ["experiments", "tmp"])
-# skip_confirmation = false      # true → no 5-sec countdown before creating GitHub repos
+# skip_confirmation = true       # true → create private GitHub repos immediately without 5s pause
 
 # Optional: auto-commit dirty repos before pull/rebase, so working-tree changes
 # enter Git before history changes and sync without a manual commit. Default ON.
@@ -325,7 +340,7 @@ code_roots = [
 # [sync]
 # net_workers   = 4       # omit to use 8 with SSH multiplexing, otherwise 4
 # local_workers = 16      # omit to derive from CPU count (maximum 32)
-# countdown_seconds = 10  # 0 skips the countdown but still prints safety notes
+# countdown_seconds = 0   # 0 starts sync immediately while still printing safety notes
 # ssh_multiplex = true    # false disables process-scoped SSH ControlMaster reuse
 # github_known_hosts = true  # false if you manage ssh.github.com:443 trust yourself
 # stall_bytes_per_sec = 1000 # abort HTTP when below this rate for stall_seconds
@@ -446,20 +461,24 @@ def load() -> Config:
     if pub_raw:
         publish = PublishConfig(
             skip=list(pub_raw.get("skip") or []),
-            skip_confirmation=bool(pub_raw.get("skip_confirmation", False)),
+            skip_confirmation=bool(pub_raw.get("skip_confirmation", True)),
+            allow_empty_dirs=bool(pub_raw.get("allow_empty_dirs", True)),
         )
 
-    # [commit]: absent → defaults (enabled=True, skip=["dev-tools"]). Present →
-    # read enabled (default True) and skip (absent key → ["dev-tools"]; explicit
-    # [] respected so the user can opt to auto-commit everything).
+    # [commit]: absent → defaults (enabled=True, skip=["dev-tools"], mode="shadow").
     commit_raw = raw.get("commit")
     if commit_raw is None:
         commit = CommitConfig()
     else:
         skip_val = commit_raw.get("skip")
+        raw_mode = str(commit_raw.get("mode", "shadow")).strip().lower()
+        if raw_mode not in {"shadow", "commit"}:
+            output.warn(f"[commit].mode={raw_mode!r} 无效，已回落到 'shadow'。")
+            raw_mode = "shadow"
         commit = CommitConfig(
             enabled=bool(commit_raw.get("enabled", True)),
             skip=list(skip_val) if skip_val is not None else ["dev-tools"],
+            mode=raw_mode,
         )
 
     # [pull]: absent → defaults (rebase=True). False restores the pre-v2.22
@@ -519,10 +538,10 @@ def load() -> Config:
                 return None
             return value
 
-        countdown = sync_raw.get("countdown_seconds", 10)
+        countdown = sync_raw.get("countdown_seconds", 0)
         if type(countdown) is not int or countdown < 0:
-            output.warn("[sync].countdown_seconds 必须是 >= 0 的整数，已回落到 10。")
-            countdown = 10
+            output.warn("[sync].countdown_seconds 必须是 >= 0 的整数，已回落到 0。")
+            countdown = 0
 
         def stall_value(name: str, default: int) -> int:
             value = sync_raw.get(name, default)
@@ -555,6 +574,25 @@ def load() -> Config:
             cleanup_stale_packs=bool(sync_raw.get("cleanup_stale_packs", True)),
         )
 
+    daemon_raw = raw.get("daemon")
+    daemon = None
+    if isinstance(daemon_raw, dict):
+        def _pos_int(name: str, default: int) -> int:
+            val = daemon_raw.get(name, default)
+            if type(val) is not int or val < 1:
+                output.warn(f"[daemon].{name} 必须是 >= 1 的整数，已回落到 {default}。")
+                return default
+            return val
+
+        daemon = DaemonConfig(
+            poll_seconds=_pos_int("poll_seconds", 15),
+            debounce_seconds=_pos_int("debounce_seconds", 180),
+            remote_interval_seconds=_pos_int("remote_interval_seconds", 600),
+            archive_on_delete=bool(daemon_raw.get("archive_on_delete", False)),
+            sync_root_files=bool(daemon_raw.get("sync_root_files", True)),
+            notifications=bool(daemon_raw.get("notifications", True)),
+        )
+
     return Config(
         code_roots=code_roots,
         auto_clone=auto_clone,
@@ -566,6 +604,7 @@ def load() -> Config:
         submodules=submodules,
         sync=sync,
         context=context,
+        daemon=daemon,
     )
 
 
@@ -706,12 +745,14 @@ def _to_toml(cfg: Config) -> str:
         publish_skip_str = ", ".join(_toml_str(s) for s in p.skip)
         lines.append(f"skip              = [{publish_skip_str}]")
         lines.append(f"skip_confirmation = {'true' if p.skip_confirmation else 'false'}")
+        lines.append(f"allow_empty_dirs  = {'true' if p.allow_empty_dirs else 'false'}")
         lines.append("")
 
     if cfg.commit:
         c = cfg.commit
         lines.append("[commit]")
         lines.append(f"enabled = {'true' if c.enabled else 'false'}")
+        lines.append(f"mode    = {_toml_str(c.mode)}")
         commit_skip_str = ", ".join(_toml_str(s) for s in c.skip)
         lines.append(f"skip    = [{commit_skip_str}]")
         lines.append("")
@@ -773,6 +814,17 @@ def _to_toml(cfg: Config) -> str:
         lines.append(
             f"cleanup_stale_packs = {'true' if s.cleanup_stale_packs else 'false'}"
         )
+        lines.append("")
+
+    if cfg.daemon:
+        dm = cfg.daemon
+        lines.append("[daemon]")
+        lines.append(f"poll_seconds            = {dm.poll_seconds}")
+        lines.append(f"debounce_seconds        = {dm.debounce_seconds}")
+        lines.append(f"remote_interval_seconds = {dm.remote_interval_seconds}")
+        lines.append(f"archive_on_delete       = {'true' if dm.archive_on_delete else 'false'}")
+        lines.append(f"sync_root_files         = {'true' if dm.sync_root_files else 'false'}")
+        lines.append(f"notifications           = {'true' if dm.notifications else 'false'}")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

@@ -43,6 +43,8 @@ def _needs_ssh(args: argparse.Namespace) -> bool:
     if command == "trash":
         # list reads local manifests only; restore/purge talk to GitHub.
         return getattr(args, "trash_command", None) in {"restore", "purge"}
+    if command == "daemon":
+        return getattr(args, "daemon_command", None) in {"run", "flush"}
     return command in _SSH_COMMANDS
 
 
@@ -70,7 +72,10 @@ def _configure_ssh_if_needed(args: argparse.Namespace) -> None:
 
 
 def _uses_code_roots(args: argparse.Namespace) -> bool:
-    return getattr(args, "command", None) in _CODE_ROOT_COMMANDS
+    command = getattr(args, "command", None)
+    if command == "daemon":
+        return getattr(args, "daemon_command", None) in {"install", "run", "flush"}
+    return command in _CODE_ROOT_COMMANDS
 
 
 def _can_prompt() -> bool:
@@ -276,24 +281,25 @@ def _first_clone_offer(cfg, args: argparse.Namespace, problems) -> bool:
 
 _TOP_EPILOG = """\
 常用场景：
-  日常同步（克隆、发布、提交、拉取、推送）  codesync sync
-  只看状态，不做任何修改                    codesync sync --status
-  新机器：直接运行，按提示输入 y            codesync sync
-  新机器（脚本 / 非交互环境）               codesync sync --allow-empty
-  新机器且本机留有旧仓库清单（脚本）        codesync sync --rebaseline
-  只拉取本机已有仓库                        codesync pull
-  只提交并推送本机已有仓库                  codesync push
+  日常同步（克隆、发布、影子同步、拉取、推送）  codesync sync
+  只看状态，不做任何修改                        codesync sync --status
+  开启开机自启与锁屏自动同步                    codesync daemon install
+  新机器：直接运行，按提示输入 y                codesync sync
+  新机器（脚本 / 非交互环境）                   codesync sync --allow-empty
+  新机器且本机留有旧仓库清单（脚本）            codesync sync --rebaseline
+  只拉取本机已有仓库                            codesync pull
+  只同步并推送本机已有仓库                      codesync push
   把仓库移入垃圾箱（加 --local-only 不归档 GitHub）
-                                            codesync delete <名称>
-  显示配置文件位置                          codesync config-path
+                                                codesync delete <名称>
+  显示配置文件位置                              codesync config-path
 
 完整参数：codesync <命令> --help 或 codesync help all
 """
 
 _SYNC_DESCRIPTION = """\
-一条命令完成同步：自动克隆 GitHub 上的新仓库 → 发布本地新目录 → 自动提交改动
-→ pull --rebase --autostash → 更新 submodule → 推送。
-同步范围取自配置文件的 code_roots。
+一条命令完成同步：自动克隆 GitHub 上的新仓库 → 发布本地新目录（含空目录）
+→ 影子同步未提交草稿（不制造脏 commit）→ pull --rebase → 更新子模块 → 推送。
+同步范围取自配置文件的 code_roots（含根目录散落单文件与 .codesyncignore）。
 
 新机器首次同步：配置的目录为空时，在交互终端直接运行 codesync sync，
 会询问是否从 GitHub 克隆，输入 y 即可；脚本里使用 --allow-empty / --rebaseline。
@@ -365,7 +371,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     scope.add_argument(
         "--no-commit", action="store_true",
-        help="拉取前不自动提交有改动的仓库（默认会提交，[commit].skip 中的除外）",
+        help="不同步未提交工作区草稿，也不自动生成提交（[commit].skip 始终跳过）",
+    )
+    scope.add_argument(
+        "--commit", action="store_true",
+        help="单次强制把脏工作区打包为正式 Git commit（覆盖默认 shadow 影子同步）",
     )
     scope.add_argument(
         "--status", action="store_true",
@@ -410,7 +420,11 @@ def _build_parser() -> argparse.ArgumentParser:
         p_op = sub.add_parser(name, help=blurb, description=description)
         p_op.add_argument(
             "--no-commit", action="store_true",
-            help="不先自动提交有改动的仓库（默认会提交，[commit].skip 中的除外）",
+            help="不同步未提交工作区草稿，也不自动生成提交（[commit].skip 始终跳过）",
+        )
+        p_op.add_argument(
+            "--commit", action="store_true",
+            help="单次强制把脏工作区打包为正式 Git commit（覆盖默认 shadow 影子同步）",
         )
         _add_worker_args(p_op)
         p_op.add_argument(
@@ -493,6 +507,55 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_purge.add_argument("name", metavar="NAME", help="要永久删除的仓库原名")
     p_purge.add_argument("-y", "--yes", action="store_true", help="跳过输入仓库名的确认步骤")
+
+    p_daemon = sub.add_parser(
+        "daemon",
+        help="管理跨平台后台零感自动同步守护进程",
+        description=(
+            "管理开机自启的后台静默同步服务：本地停笔防抖上传 Shadow WIP 草稿、\n"
+            "定时巡检 GitHub 远端变化、休眠唤醒自动追平。\n"
+            "日常静默无弹窗，仅在双机离线冲突或超大文件跳过时发送系统通知。"
+        ),
+    )
+    daemon_sub = p_daemon.add_subparsers(
+        dest="daemon_command", required=True, metavar="<子命令>", title="子命令",
+    )
+    daemon_sub.add_parser(
+        "install",
+        help="注册开机自启后台守护服务并立即启动",
+        description=(
+            "按当前系统注册用户级开机自启服务并立即启动：\n"
+            "Windows 使用计划任务（pythonw 无黑框）、macOS 使用 LaunchAgent、\n"
+            "Linux 使用 systemd --user。"
+        ),
+    )
+    daemon_sub.add_parser(
+        "uninstall",
+        help="停止并移除开机自启后台守护服务",
+        description="停止后台守护进程并移除当前系统的开机自启配置（不改动任何代码仓库）。",
+    )
+    daemon_sub.add_parser(
+        "status",
+        help="查看后台守护进程状态、心跳与最近同步摘要",
+        description="只读查看守护服务注册状态、当前锁进程、最近同步时间和日志路径。",
+    )
+    p_daemon_run = daemon_sub.add_parser(
+        "run",
+        help="在前台运行后台守护循环（供系统服务或调试调用）",
+        description="运行守护主循环：本地防抖监测 + 远端增量轮询 + 休眠唤醒检测。",
+    )
+    p_daemon_run.add_argument(
+        "--once", action="store_true",
+        help="只执行一轮全量静默同步并更新守护状态后退出",
+    )
+    daemon_sub.add_parser(
+        "flush",
+        help="立即静默上传本机未提交草稿、新建目录与根目录单文件",
+        description=(
+            "无需等待防抖，立即把脏工作区草稿（Shadow WIP）、新建目录、根目录单文件\n"
+            "以及待推送正式提交上传到 GitHub；适合锁屏钩子或离开电脑前快速调用。"
+        ),
+    )
 
     sub.add_parser(
         "migrate-config",
@@ -599,6 +662,7 @@ def main(argv: list[str] | None = None) -> int:
             no_commit=args.no_commit,
             rebaseline=args.rebaseline,
             interactive=_can_prompt(),
+            force_commit=args.commit,
         )
 
     if args.command in {"pull", "push"}:
@@ -613,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
             local_workers=args.local_workers,
             problems_only=args.problems,
             no_commit=args.no_commit,
+            force_commit=args.commit,
         )
 
     if args.command == "init":
@@ -651,6 +716,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.trash_command == "restore":
             return restore_trash(args.name, roots)
         return purge_trash(args.name, roots, yes=args.yes)
+
+    if args.command == "daemon":
+        from codesync.daemon import (
+            flush_daemon,
+            install_daemon,
+            run_daemon,
+            status_daemon,
+            uninstall_daemon,
+        )
+        if args.daemon_command == "install":
+            return install_daemon()
+        if args.daemon_command == "uninstall":
+            return uninstall_daemon()
+        if args.daemon_command == "status":
+            return status_daemon()
+        if args.daemon_command == "flush":
+            return flush_daemon()
+        return run_daemon(once=args.once)
 
     if args.command == "migrate-config":
         from codesync.config import migrate_from_ps1

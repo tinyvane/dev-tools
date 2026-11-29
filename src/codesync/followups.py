@@ -18,6 +18,7 @@ class Followup:
 
 
 _items: list[Followup] = []
+_last_printed: list[Followup] = []
 _keys: set[tuple[str, str]] = set()
 _lock = threading.Lock()
 
@@ -68,12 +69,22 @@ def clear() -> None:
     """Discard every pending item."""
     with _lock:
         _items.clear()
+        _last_printed.clear()
         _keys.clear()
+
+
+def last_printed() -> list[Followup]:
+    """Return followups rendered by the most recent ``print_followups()`` call."""
+    with _lock:
+        return list(_last_printed)
 
 
 def print_followups() -> None:
     """Print pending work grouped by kind; stay completely silent when empty."""
     pending = drain()
+    with _lock:
+        _last_printed.clear()
+        _last_printed.extend(pending)
     if not pending:
         return
 

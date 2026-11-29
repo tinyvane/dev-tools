@@ -145,7 +145,7 @@ def test_run_sync_routes_local_and_network_workers_separately(monkeypatch):
     fake_cfg = cfg_mod.Config(
         code_roots=[],
         auto_clone=cfg_mod.AutoCloneConfig(owner="me", target="/tmp/target"),
-        commit=cfg_mod.CommitConfig(skip=[]),
+        commit=cfg_mod.CommitConfig(skip=[], mode="commit"),
         submodules=cfg_mod.SubmodulesConfig(recurse=True),
     )
     monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
@@ -283,7 +283,7 @@ def test_run_sync_auto_commit_happens_before_pull(monkeypatch, tmp_path):
     events: list[tuple[str, bool | None]] = []
     fake_cfg = cfg_mod.Config(
         code_roots=[],
-        commit=cfg_mod.CommitConfig(skip=[]),
+        commit=cfg_mod.CommitConfig(skip=[], mode="commit"),
         pull=cfg_mod.PullConfig(),
         submodules=cfg_mod.SubmodulesConfig(recurse=False),
     )
@@ -569,6 +569,7 @@ def _preset_events(monkeypatch, tmp_path):
     fake_cfg = cfg_mod.Config(
         code_roots=[],
         auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(tmp_path)),
+        commit=cfg_mod.CommitConfig(skip=[], mode="commit"),
         submodules=cfg_mod.SubmodulesConfig(recurse=False),
     )
     events: list[tuple[str, bool | None]] = []
@@ -670,3 +671,34 @@ def test_push_never_updates_submodules_even_with_recurse(monkeypatch, tmp_path):
     _events, calls, _repo = _submodule_preset(monkeypatch, tmp_path)
     assert sync.run_push() == 0
     assert calls == []
+
+
+def test_default_sync_uses_shadow_wip_and_force_commit_overrides(monkeypatch, tmp_path):
+    """v2.40.0+: default CommitConfig uses Shadow WIP; --commit forces formal commit."""
+    events: list[tuple[str, object]] = []
+    fake_cfg = cfg_mod.Config(
+        code_roots=[],
+        commit=cfg_mod.CommitConfig(skip=[]),
+        submodules=cfg_mod.SubmodulesConfig(recurse=False),
+    )
+    assert fake_cfg.commit.mode == "shadow"
+    go = _stub_sync_pipeline(monkeypatch, tmp_path, fake_cfg, events)
+    monkeypatch.setattr(
+        go, "auto_commit_dirty",
+        lambda *a, **k: events.append(("formal-commit", None)) or [],
+    )
+    import codesync.shadow_wip as sw
+    monkeypatch.setattr(
+        sw, "parallel_shadow_sync",
+        lambda repos, push_set, *, max_workers, **kw:
+            events.append(("shadow-sync", max_workers)) or [
+                sw.ShadowRepoOutcome(repo=r, ok=True) for r in repos
+            ],
+    )
+
+    assert sync.run_sync(no_publish=True, net_workers=5) == 0
+    assert events == [("shadow-sync", 5)]
+
+    events.clear()
+    assert sync.run_sync(no_publish=True, force_commit=True) == 0
+    assert events == [("formal-commit", None), ("pull", True), ("push", None)]

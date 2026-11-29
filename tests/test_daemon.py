@@ -1,0 +1,260 @@
+"""Unit & integration tests for the cross-platform zero-sense daemon (`daemon.py`)."""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from codesync import cli, config as cfg_mod, daemon, followups, paths
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cfg(tmp_path: Path, monkeypatch):
+    cfg_dir = tmp_path / "codesync_cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(paths, "config_dir", lambda: cfg_dir)
+    followups.clear()
+    yield cfg_dir / "config.toml"
+    followups.clear()
+
+
+def test_single_instance_lock_prevents_second_holder(tmp_path: Path):
+    lock_file = tmp_path / "daemon.lock"
+    first = daemon.DaemonSingleInstanceLock(lock_file)
+    second = daemon.DaemonSingleInstanceLock(lock_file)
+    assert first.acquire() is True
+    try:
+        running, _pid = daemon.is_daemon_running(lock_file)
+        assert running is True
+        assert second.acquire() is False
+    finally:
+        first.release()
+
+    running_after, _ = daemon.is_daemon_running(lock_file)
+    assert running_after is False
+    assert second.acquire() is True
+    second.release()
+
+
+def test_repo_and_root_signature_scanners(tmp_path: Path):
+    root = tmp_path / "SyncRepos"
+    repo = root / "alpha"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+
+    sig1 = daemon.scan_repo_signature(repo)
+    # Changes inside node_modules are ignored
+    (repo / "node_modules" / "pkg" / "index.js").write_text("ignored\n", encoding="utf-8")
+    assert daemon.scan_repo_signature(repo) == sig1
+
+    # Creating an empty directory or editing a source file changes signature
+    (repo / "empty_dir").mkdir()
+    sig2 = daemon.scan_repo_signature(repo)
+    assert sig2 != sig1
+
+    # Root loose file changes root signature
+    rs1 = daemon.scan_root_signature([root], set())
+    (root / "notes.txt").write_text("hello\n", encoding="utf-8")
+    rs2 = daemon.scan_root_signature([root], set())
+    assert rs2 != rs1
+
+
+def test_daemon_engine_debounce_index_lock_and_wake_jump(tmp_path: Path, monkeypatch):
+    root = tmp_path / "SyncRepos"
+    repo = root / "proj"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / ".git" / "packed-refs").write_text("# pack-refs\n", encoding="utf-8")
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+
+    fake_cfg = cfg_mod.Config(
+        code_roots=[str(root)],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(root)),
+        commit=cfg_mod.CommitConfig(skip=[], mode="shadow"),
+        submodules=cfg_mod.SubmodulesConfig(recurse=False),
+        daemon=cfg_mod.DaemonConfig(
+            poll_seconds=15,
+            debounce_seconds=40,
+            remote_interval_seconds=600,
+            notifications=False,
+        ),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
+    monkeypatch.setattr("codesync.updater.enforce_up_to_date", lambda *a, **k: True)
+
+    full_syncs: list[str] = []
+    settled_syncs: list[list[str]] = []
+
+    monkeypatch.setattr(
+        daemon.sync_mod, "run_sync",
+        lambda **kw: full_syncs.append("full") or 0,
+    )
+    monkeypatch.setattr(
+        daemon, "probe_remote_inventory",
+        lambda owner: {"proj": ("2026-11-29T00:00:00Z", False)},
+    )
+    monkeypatch.setattr(
+        daemon.shadow_wip, "parallel_shadow_sync",
+        lambda repos, push_set, **kw:
+            settled_syncs.append([r.name for r in repos]) or [],
+    )
+
+    eng = daemon.DaemonEngine()
+
+    # Tick 0: initial startup alignment runs full sync
+    assert eng.step(now_mono=100.0, now_wall=1000.0) == 0
+    assert len(full_syncs) == 1
+
+    # Tick 1 (t=115): user edits `a.txt` -> enters debounce, no sync yet
+    (repo / "a.txt").write_text("v2-editing\n", encoding="utf-8")
+    assert eng.step(now_mono=115.0, now_wall=1015.0) == 0
+    assert settled_syncs == []
+    assert daemon.load_daemon_state()["pending_repos"] == ["proj"]
+
+    # Tick 2 (t=130, only +15s < 40s debounce): still waiting
+    assert eng.step(now_mono=130.0, now_wall=1030.0) == 0
+    assert settled_syncs == []
+
+    # Tick 3 (t=160, +45s >= 40s), BUT `.git/index.lock` exists -> deferred safely!
+    lock_file = repo / ".git" / "index.lock"
+    lock_file.write_text("locked", encoding="utf-8")
+    assert eng.step(now_mono=160.0, now_wall=1060.0) == 0
+    assert settled_syncs == []
+
+    # Tick 4 (t=175): lock removed -> settled repo sync runs!
+    lock_file.unlink()
+    assert eng.step(now_mono=175.0, now_wall=1075.0) == 0
+    assert settled_syncs == [["proj"]]
+    assert daemon.load_daemon_state()["pending_repos"] == []
+
+    # Tick 5: system sleeps for 2 hours (wall jumps +7200s while mono barely moved) -> wake sync!
+    assert eng.step(now_mono=190.0, now_wall=8275.0) == 0
+    assert len(full_syncs) == 2
+
+
+@pytest.mark.parametrize("platform_name", ["win32", "darwin", "linux"])
+def test_daemon_install_uninstall_status_across_platforms(
+    tmp_path: Path, monkeypatch, platform_name: str,
+):
+    monkeypatch.setattr(daemon.sys, "platform", platform_name)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    calls: list[list[str]] = []
+
+    def fake_proc_run(cmd, **kwargs):
+        calls.append([str(c) for c in cmd])
+        return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+
+    monkeypatch.setattr(daemon.proc, "run", fake_proc_run)
+
+    assert daemon.install_daemon() == 0
+    assert daemon.status_daemon() == 0
+    assert daemon.uninstall_daemon() == 0
+
+    flat = [" ".join(c) for c in calls]
+    if platform_name == "win32":
+        assert any("schtasks /Create" in c and "CodesyncDaemon" in c for c in flat)
+        assert any("schtasks /Create" in c and "CodesyncLockFlush" in c for c in flat)
+        assert any("schtasks /Run" in c for c in flat)
+        assert any("schtasks /Delete" in c and "CodesyncDaemon" in c for c in flat)
+        assert any("schtasks /Delete" in c and "CodesyncLockFlush" in c for c in flat)
+    elif platform_name == "darwin":
+        assert any("launchctl load" in c for c in flat)
+        assert any("launchctl unload" in c for c in flat)
+    else:
+        assert any("systemctl --user enable --now" in c for c in flat)
+        assert any("systemctl --user disable --now" in c for c in flat)
+
+
+def test_cli_daemon_status_and_uninstall_skip_network_and_preflight(monkeypatch):
+    monkeypatch.setattr(cli, "_ensure_runtime_config", lambda args: True)
+    monkeypatch.setattr(cli, "_configure_ssh_if_needed", lambda args: None)
+    monkeypatch.setattr("codesync.updater.report_pending_update", lambda: None)
+    monkeypatch.setattr(daemon, "status_daemon", lambda: 0)
+    monkeypatch.setattr(daemon, "uninstall_daemon", lambda: 0)
+
+    assert cli.main(["daemon", "status"]) == 0
+    assert cli.main(["daemon", "uninstall"]) == 0
+    assert paths.daemon_log_file().name == "daemon.log"
+
+
+def test_flush_daemon_publishes_syncs_root_files_and_uploads_dirty_wip(
+    tmp_path: Path, monkeypatch,
+):
+    root = tmp_path / "SyncRepos"
+    repo = root / "dirty_proj"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / ".git" / "packed-refs").write_text("# pack-refs\n", encoding="utf-8")
+    (repo / "work.py").write_text("print(1)\n", encoding="utf-8")
+
+    fake_cfg = cfg_mod.Config(
+        code_roots=[str(root)],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(root)),
+        publish=cfg_mod.PublishConfig(),
+        commit=cfg_mod.CommitConfig(skip=[], mode="shadow"),
+        submodules=cfg_mod.SubmodulesConfig(recurse=False),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
+    monkeypatch.setattr("codesync.updater.enforce_up_to_date", lambda *a, **k: True)
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        daemon.publish, "publish_orphans",
+        lambda cfg, *, quiet_confirm=False, **kw: events.append(f"publish:{quiet_confirm}") or 0,
+    )
+    monkeypatch.setattr(
+        daemon.root_files, "sync_root_loose_files",
+        lambda cfg, **kw: events.append("root_files") or True,
+    )
+    monkeypatch.setattr(
+        daemon.shadow_wip, "parallel_shadow_sync",
+        lambda repos, push_set, **kw: events.append(f"shadow:{[r.name for r in repos]}") or [],
+    )
+
+    assert daemon.flush_daemon() == 0
+    assert events == ["publish:True", "root_files", "shadow:['dirty_proj']"]
+
+
+def test_session_lock_triggers_immediate_flush_without_debounce_and_unlock_syncs(
+    tmp_path: Path, monkeypatch,
+):
+    root = tmp_path / "SyncRepos"
+    repo = root / "proj"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / ".git" / "packed-refs").write_text("# pack-refs\n", encoding="utf-8")
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+
+    fake_cfg = cfg_mod.Config(
+        code_roots=[str(root)],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(root)),
+        commit=cfg_mod.CommitConfig(skip=[], mode="shadow"),
+        submodules=cfg_mod.SubmodulesConfig(recurse=False),
+        daemon=cfg_mod.DaemonConfig(debounce_seconds=180, notifications=False),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
+
+    events: list[str] = []
+    monkeypatch.setattr(daemon.sync_mod, "run_sync", lambda **kw: events.append("full") or 0)
+    monkeypatch.setattr(daemon, "flush_daemon", lambda *, quiet=False: events.append(f"flush:{quiet}") or 0)
+    monkeypatch.setattr(daemon, "probe_remote_inventory", lambda owner: {"proj": ("t1", False)})
+
+    eng = daemon.DaemonEngine()
+    assert eng.step(now_mono=10.0, now_wall=100.0) == 0
+    assert events == ["full"]
+
+    # Edit file, wait only 2 seconds (< 180s debounce), then lock screen!
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    assert eng.step(now_mono=11.0, now_wall=101.0) == 0
+    assert daemon.load_daemon_state()["pending_repos"] == ["proj"]
+
+    assert eng.step(now_mono=12.0, now_wall=102.0, session_locked=True) == 0
+    assert events[-1] == "flush:True"
+    assert daemon.load_daemon_state()["pending_repos"] == []
+
+    # Unlocking screen immediately triggers remote calibration!
+    assert eng.step(now_mono=20.0, now_wall=110.0, session_unlocked=True) == 0
+    assert events[-1] == "full"

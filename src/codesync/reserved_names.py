@@ -51,6 +51,17 @@ def is_plain_directory(path: Path) -> bool:
     return stat.S_ISDIR(st.st_mode) and not _is_link_or_reparse(st)
 
 
+def _scandir_target(path: Path) -> str | Path:
+    if os.name != "nt" or not path.is_absolute():
+        return path
+    raw = str(path)
+    if raw.startswith("\\\\?\\"):
+        return raw
+    if raw.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + raw[2:]
+    return "\\\\?\\" + raw
+
+
 def _contents(directory: Path, *, best_effort: bool) -> Iterator[tuple[Path, bool]]:
     """Yield reserved entries and ordinary leaves; never follow directory links.
 
@@ -64,23 +75,25 @@ def _contents(directory: Path, *, best_effort: bool) -> Iterator[tuple[Path, boo
     while pending:
         current = pending.pop()
         try:
-            for entry in current.iterdir():
-                try:
-                    st = entry.lstat()
-                except OSError:
-                    if not best_effort:
-                        raise
-                    continue
-                link = _is_link_or_reparse(st)
-                is_dir = stat.S_ISDIR(st.st_mode) and not link
-                if is_dir and entry.name == ".git":
-                    continue
-                # A link named `nul` is still a link: never offer to delete it.
-                reserved = is_reserved(entry.name) and not link
-                if reserved or not is_dir:
-                    yield entry, reserved
-                else:
-                    pending.append(entry)
+            with os.scandir(_scandir_target(current)) as entries:
+                for entry in entries:
+                    child = current / entry.name
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        if not best_effort:
+                            raise
+                        continue
+                    link = _is_link_or_reparse(st)
+                    is_dir = stat.S_ISDIR(st.st_mode) and not link
+                    if is_dir and entry.name == ".git":
+                        continue
+                    # A link named `nul` is still a link: never offer to delete it.
+                    reserved = is_reserved(entry.name) and not link
+                    if reserved or not is_dir:
+                        yield child, reserved
+                    else:
+                        pending.append(child)
         except OSError:
             if not best_effort:
                 raise

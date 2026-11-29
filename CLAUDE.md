@@ -1116,6 +1116,23 @@ CI 矩阵。修复行为或测试时不得通过扩大 ignore 规则掩盖新告
 `--workers 3` 直接跑了一次真实 sync。**别改回去**。参数的调用串（选项名 + metavar）必须是 ASCII：
 argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让整列错位（测试锁住）。
 
+## Shadow WIP 影子同步、全目录语义与后台守护（v2.40.0）
+
+- **默认 `commit.mode = "shadow"`**：未提交工作区草稿经私有临时 `GIT_INDEX_FILE` 捕获后写入
+  `refs/codesync/wip/<branch_key>`，绝不移动 `HEAD` 或污染正式分支日志。当 `index_tree` 与 `worktree_tree`
+  及 `HEAD^{tree}` 不同时，必须挂接 `codesync-wip-index` 父提交以保证仅存于暂存区的 blob 在 `push`/`fetch`
+  对象图中可达。
+- **跨机草稿消融与防冲突**：`~/.config/codesync/wip-state.json` 记录本机已发布/已应用快照的工作区指纹；
+  只有本机当前指纹仍严格等于已同步旧草稿时，才允许在新正式提交或新远端草稿到来时自动备份到
+  `refs/codesync/local-backup/<ts>` 并无感消融。双机离线修改必须保留本地文件并将本机草稿推至
+  `refs/codesync/wip-conflict/<host>-<branch_key>`。
+- **零侵入全目录纳管**：`shadow` 模式下新目录（含空目录）以 `--allow-empty` 初始化根提交，不向用户目录写入
+  未请求的 `.gitignore`。无 `.gitignore` 的仓库在捕获快照时通过进程级临时 `-c core.excludesFile` 排除凭据与缓存；
+  单文件 `> 95 MiB` 自动排除并记入 `followups`。根目录散落单文件隔离在 `~/.config/codesync/root-files/<owner>/`
+  对应 `<owner>/codesync-root-files`（与 `codesync-journal` 一样从常规仓库扫描与归档中排除）。
+- **守护进程边界（`daemon.py`）**：所有系统服务与通知调用必须经 `proc.run`（受 `test_timeout_coverage.py` 门禁保护），
+  单实例持有 `daemon.lock`，同步周期持有 `daemon-sync.lock`，且后台默认 `archive_on_delete = false`。
+
 ## 测试
 
 ```bash

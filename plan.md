@@ -1,6 +1,55 @@
 # codesync (dev-tools V2) — 开发计划
 
-> **当前状态**：单一 `dev-tools` 仓库、两个独立工具的重构已完成；`codesync 2.34.0` 已完成 stash 自解释诊断，`portablecodex 0.1.0` 独立负责 Codex sessions、memory、SQLite、portable CLI、引导接入和 `codexv`。现有 `V:\CodexPortable` 已原位接管并通过 verify，没有重新初始化或合并 SQLite。V1 已 frozen 为 `v1.0.0` release。
+> **当前状态**：`codesync 2.40.0` 已发布（Shadow WIP 零感影子同步 + Dropbox 全目录语义 + 跨平台后台守护进程）；`portablecodex` 继续作为同仓库下职责独立的子项目维护。V1 已 frozen 为 `v1.0.0` release。
+
+### v2.40.0（2026-11-30）— Shadow WIP 零感影子同步、Dropbox 全目录语义与跨平台守护进程（已完成）
+
+#### 1. 核心目标与设计取舍
+
+解决多机（办公室 Windows PC ↔ 家里 Windows PC / Mac mini / Ubuntu）切换时的最大摩擦：**“人离开电脑时不会特意打开终端敲 `codesync sync`，而旧的 `chore: auto-commit` 又会污染正式分支历史并抹平编辑器的未提交修改高亮现场。”**
+
+确立 **方式 ①（统一影子同步协议）**：
+- **正式分支只承载人工/Agent 有意识的 `git commit`**：无论后台守护自动运行还是手动执行 `codesync sync`（默认 `commit.mode = "shadow"`），未提交的工作区改动一律打包到远端隐藏命名空间 `refs/codesync/wip/<branch_key>`，**绝不移动 `refs/heads/<branch>`**。保留 `commit.mode = "commit"` / `--commit` 兼容旧版自动正式提交。
+- **跨机完整保留编辑现场**：目标机器拉取时保持 `HEAD` 不变，用 `index_tree` 还原暂存区、用 `worktree_tree` + `empty_dirs` 铺回工作区文件与空子目录，使另一台机器打开 VS Code / Cursor 时侧边栏的 `Modified` / `Staged` / `Untracked` 状态与离开上一台机器时完全一致。
+- **旧草稿自动消融（防次日假冲突）**：本机 `~/.config/codesync/wip-state.json` 记录已上传/已应用草稿的工作区指纹（`worktree_tree + index_tree + empty_dirs + base_head`）。当另一台机器接力修改产生新快照 `E2` 或正式提交 `C1` 后，原机器再次同步时若检测到本地脏工作区仍严格等于上次已同步的旧草稿 `E1`（无新增离线修改），先将 `E1` 留存至本地隐藏备份引用 `refs/codesync/local-backup/<ts>`，再静默平滑推进到 `E2` 或 `C1`，零冲突打扰。
+- **主动放弃草稿不诈尸**：若某台机器已应用快照 `E1` 后，用户主动 `git restore` / `checkout` 清空了工作区（变为 clean 且 `remote_wip == last_applied_wip`），下次 push 自动清理远端 `refs/codesync/wip/<branch_key>`，避免旧草稿反向复活。
+- **真双机离线冲突 Fail-Closed**：两台机器在未联网状态下各自对同一分支产生了未同步的本地修改时，绝不覆盖任何一方工作区；将本机草稿备份至 `refs/codesync/wip-conflict/<host>-<branch_key>`，保留本地现场并登记 `followups` + 系统桌面通知。
+
+#### 2. `SyncRepos` 全目录 Dropbox 语义闭环
+
+将 `code_roots`（如 `SyncRepos`）视为“底层为 Git 仓库群的 Dropbox 同步根目录”，除显式忽略项外全部自动纳管：
+- **顶层空目录自动建库同步**：新建空目录（如 `SyncRepos/new-idea/`）不再被 `publish` 跳过；在 `shadow` 默认模式下执行 `git init -b main` + `git commit --allow-empty -m "chore: init repository"` + 创建 GitHub 私有库并推送，工作区**零多余文件（不强写 `.gitignore` 或 `.gitkeep`）**，其他机器 clone 后同样是合法空目录。
+- **新目录非空草稿无损接管**：新建非空无 `.git` 目录在 `shadow` 模式下同样以 `--allow-empty` 建立根提交并创建私有库，目录内尚未手动 commit 的文件直接走 Shadow WIP 同步，既上云又保留未提交状态。
+- **无侵入隐式安全排除与超大文件隔离**：当仓库自身没有 `.gitignore` 时，Shadow WIP 临时索引通过进程级 `-c core.excludesFile=<temp>` 默认排除敏感凭据（`.env*` 但放行 `.env.example`、私钥证书等）与构建缓存（`node_modules/`、`.venv/`、`__pycache__/`、`.DS_Store`），不改动用户工作区文件；对 `>95 MiB` 单文件自动排除在快照之外并提示待办，绝不把大文件焊死进历史导致整个仓库无法推送。
+- **跨机同步的 `.codesyncignore`**：支持在 `code_root/.codesyncignore` 中声明忽略的顶层目录或根文件名，统一作用于 `github_auto`、`publish`、`shadow_wip` 与根目录散落文件同步。
+- **根目录散落单文件同步（`root_files.py`）**：将 `code_root` 下直接存放的单文件（含 `.codesyncignore`）隔离镜像至 `~/.config/codesync/root-files/<owner>/` 并关联隐藏私有仓库 `<owner>/codesync-root-files`（常规 repo 扫描与 auto-clone 自动排除该管理仓库，和 `codesync-journal` 同级），避免在 `SyncRepos` 根目录直接建 `.git` 误伤子仓库。
+- **资源管理器 / Finder 直接改名同步与 `rename` 状态修复**：
+  - 修复 `codesync rename` 后未即时同步更新 `known-repos.json`（`Known` / `Repositories`）及 `missing_for_archive` 未校验 `Repositories` 历史 `repo_id` 的边界缺陷；
+  - 当用户在 Explorer / Finder 中直接修改已纳管仓库的目录名（非 `--local-only` 标记）时，`github_auto` 通过同一 `repo_id` / `origin` 的路径变化自动识别改名意图，联动更新 GitHub 仓库名、`origin` URL 与其他机器目录名。
+
+#### 3. 跨平台零依赖后台守护进程（`codesync daemon`）
+
+保持 `pyproject.toml` **零第三方依赖**、所有子进程经 `proc.run` 受控执行：
+- **双节奏调度引擎（`daemon.py`）**：
+  - **本地变更防抖环**（默认每 15s 轻量扫描目录树 `mtime`，耗时 `<100ms`）：检测到仓库或根目录文件变化后启动防抖计时；静默稳定满 `debounce_seconds`（默认 180s）且无活跃 `.git/index.lock` 时，**仅对发生变化的仓库**执行定向增量同步（2～3 秒完成）。
+  - **远端增量巡检与唤醒环**（默认每 600s + 进程启动时 + 睡眠唤醒时钟跳变检测时）：通过 GitHub 列表 `pushedAt` 与远端引用比对快速定位云端变化的仓库，拉取新仓库、正式提交与远端 Shadow WIP 快照。
+  - **后台删除保护**：守护模式下默认不自动执行远端归档（`[daemon] archive_on_delete = false`），发现本地缺失已知目录时仅发温和桌面通知，留给显式 `codesync sync` 或 `codesync delete` 确认，彻底杜绝无人值守误删。
+- **子命令体系**：
+  - `codesync daemon install`：跨平台一键注册用户态自启（Windows 计划任务登录无窗口自启 + `Win+L` 会话锁屏即时 `flush` 钩子；macOS `~/Library/LaunchAgents/com.tinyvane.codesync.plist`；Linux `~/.config/systemd/user/codesync.service`）。
+  - `codesync daemon uninstall`：停止并移除自启服务/任务。
+  - `codesync daemon status`：显示安装状态、守护 PID、最近同步时间、防抖队列与日志摘要。
+  - `codesync daemon run [--once]` / `codesync daemon flush`：守护主循环与离开锁屏时的快速冲刷入口。
+- **异常时才出声的跨平台通知**：正常同步 100% 静默；仅在双机草稿冲突、rebase 冲突、超大文件跳过时调用原生系统通知（Windows Toast / macOS `osascript` / Linux `notify-send`）。
+
+#### 4. 分阶段实施清单
+
+- [x] 阶段 1：`plan.md` 架构落盘 + 修复 `reserved_names.py` 与 `test_reserved_names.py` 在 Windows 10 下的设备名与符号链接兼容。
+- [x] 阶段 2：实现 `src/codesync/shadow_wip.py`（临时索引快照打包、`index_tree` 父提交对象可达性、`worktree_tree` + `empty_dirs` 无损铺回、旧草稿自动消融、主动丢弃识别、`>95 MiB` 排除与状态账本），接入 `sync.py` 与 `status.py`（`+wip-synced` 状态展示）。
+- [x] 阶段 3：升级 `publish.py`、`github_auto.py`、`rename.py` 与新增 `src/codesync/root_files.py`、`src/codesync/ignore_rules.py`（支持顶层空目录建库、`.codesyncignore`、根目录单文件镜像、Explorer/Finder 改名自动同步及 `repo_id` 归档核验）。
+- [x] 阶段 4：实现 `src/codesync/daemon.py` 与 `cli.py` 中文子命令/帮助接入（`install` / `uninstall` / `status` / `run` / `flush`）。
+- [x] 阶段 5：编写完整单测与真实本地 Git 端到端回归测试（覆盖双机草稿接力、次日旧草稿自动消融、主动放弃草稿、双机离线冲突、空目录与空子目录、根目录单文件、Explorer 改名、守护防抖与跨平台注册），更新 `README.md`、`CLAUDE.md`、`CHANGELOG.md` 与版本号 `2.40.0`，通过全量 `pytest`、`ruff check .` 与本机安装验收。
+
+---
 
 ### v2.34.0（2026-09-05）— stash 自解释诊断与精确处置建议（已完成）
 

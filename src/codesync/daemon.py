@@ -1,0 +1,1483 @@
+"""Cross-platform zero-sense background sync daemon (`codesync daemon`).
+
+Design goals:
+- Zero third-party Python dependencies (pure stdlib + `codesync.proc.run`).
+- Hybrid trigger:
+  1. Fast local worktree mtime/count scanner (`poll_seconds = 15`) with per-repo
+     idle debounce (`debounce_seconds = 180`), skipping `.git/index.lock` and
+     in-progress rebase/merge/cherry-pick/bisect states.
+  2. Periodic remote inventory poll (`remote_interval_seconds = 600`) via
+     `gh repo list --json name,pushedAt,isArchived` plus a 1-hour full-sync
+     safety backstop.
+  3. Wall-clock jump detector to trigger an immediate remote check upon waking
+     from sleep / opening laptop lid.
+  4. `codesync daemon flush` for instant pre-lock / walk-away upload of dirty
+     worktrees, orphan directories, and root loose files.
+- Quiet by default: desktop notifications fire ONLY on conflicts, `>95 MiB`
+  skipped files, or deferred deletions requiring user attention.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import signal
+import stat
+import sys
+import threading
+import time
+from typing import Iterator
+from xml.sax.saxutils import escape as xml_escape
+
+from codesync import (
+    auth,
+    config as cfg_mod,
+    followups,
+    git_ops,
+    git_transport,
+    ignore_rules,
+    output,
+    paths,
+    proc,
+    publish,
+    reserved_names,
+    root_files,
+    shadow_wip,
+    sync as sync_mod,
+)
+
+
+MAX_LOG_BYTES = 5 * 1024 * 1024
+NOTIFICATION_COOLDOWN_SEC = 4 * 3600
+FULL_SYNC_BACKSTOP_SEC = 3600
+WAKE_JUMP_THRESHOLD_SEC = 45.0
+
+WINDOWS_TASK_NAME = "CodesyncDaemon"
+WINDOWS_LOCK_TASK_NAME = "CodesyncLockFlush"
+MACOS_LABEL = "com.tinyvane.codesync"
+LINUX_UNIT_NAME = "codesync.service"
+
+_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+})
+
+_NOTIFY_KINDS: frozenset[str] = frozenset({
+    "wip-conflict",
+    "oversize-file",
+    "oversized-wip",
+    "root-file-oversize",
+    "diverged",
+    "clone-conflict",
+    "reserved-name",
+    "root-file-conflict",
+    "daemon-deferred-delete",
+})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _local_stamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log_daemon(message: str) -> None:
+    """Append a timestamped line to `daemon.log` with 5 MiB rotation."""
+    log_path = paths.daemon_log_file()
+    try:
+        paths.ensure_config_dir()
+        try:
+            if log_path.exists() and log_path.stat().st_size >= MAX_LOG_BYTES:
+                rotated = log_path.with_name(log_path.name + ".1")
+                os.replace(log_path, rotated)
+        except OSError:
+            pass
+        line = f"[{_local_stamp()}] {message}\n"
+        with log_path.open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(line)
+    except OSError:
+        pass
+
+
+def load_daemon_state() -> dict:
+    state_path = paths.daemon_state_file()
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_daemon_state(state_data: dict) -> None:
+    state_path = paths.daemon_state_file()
+    try:
+        paths.ensure_config_dir()
+        tmp = state_path.with_name(f".{state_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        payload = json.dumps(state_data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, state_path)
+    except OSError:
+        pass
+
+
+def _try_lock_file_nonblocking(fd: int) -> bool:
+    if os.name == "nt":
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    else:
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+
+def _unlock_file(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+class DaemonSingleInstanceLock:
+    """OS-level non-blocking exclusive lock preventing duplicate daemons."""
+
+    def __init__(self, lock_path: Path | None = None) -> None:
+        self.lock_path = lock_path or paths.daemon_lock_file()
+        self._handle = None
+
+    def acquire(self) -> bool:
+        paths.ensure_config_dir()
+        handle = self.lock_path.open("a+b")
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"0\n")
+                handle.flush()
+            if not _try_lock_file_nonblocking(handle.fileno()):
+                handle.close()
+                return False
+            self._handle = handle
+            return True
+        except OSError:
+            handle.close()
+            return False
+
+    def release(self) -> None:
+        if self._handle is None:
+            return
+        try:
+            _unlock_file(self._handle.fileno())
+        finally:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            self._handle = None
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+def is_daemon_running(lock_path: Path | None = None) -> tuple[bool, int | None]:
+    """Probe whether a live process currently holds `daemon.lock`."""
+    target = lock_path or paths.daemon_lock_file()
+    state_data = load_daemon_state()
+    pid = state_data.get("pid") if isinstance(state_data.get("pid"), int) else None
+    if not target.exists():
+        return False, None
+    probe = DaemonSingleInstanceLock(target)
+    if probe.acquire():
+        probe.release()
+        return False, None
+    return True, pid
+
+
+@contextmanager
+def daemon_sync_mutex(timeout_sec: float = 120.0) -> Iterator[bool]:
+    """Coordinate `daemon run` and `daemon flush` so sync cycles never collide."""
+    paths.ensure_config_dir()
+    mutex_path = paths.config_dir() / "daemon-sync.lock"
+    handle = mutex_path.open("a+b")
+    acquired = False
+    deadline = time.monotonic() + max(0.5, timeout_sec)
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"0\n")
+            handle.flush()
+        while True:
+            if _try_lock_file_nonblocking(handle.fileno()):
+                acquired = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        yield acquired
+    finally:
+        if acquired:
+            _unlock_file(handle.fileno())
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+# ---------- Fast local filesystem signature scanners ----------
+
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def scan_repo_signature(
+    repo: Path, *, skip_rel_dirs: set[str] | None = None,
+) -> tuple[int, int, int, int, int]:
+    """Return `(max_mtime_ns, file_count, dir_count, head_mtime_ns, index_mtime_ns)`.
+
+    Pure filesystem scan — zero `git` subprocesses. Skips heavy dependency/build
+    folders and never follows symlinks or NTFS junctions.
+    """
+    skip_rel = skip_rel_dirs or set()
+    max_mtime = 0
+    file_count = 0
+    dir_count = 0
+    pending: list[tuple[Path, str]] = [(repo, "")]
+    while pending:
+        current, prefix = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name in _SCAN_SKIP_DIRS:
+                        continue
+                    rel = f"{prefix}/{entry.name}" if prefix else entry.name
+                    if rel in skip_rel:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if reserved_names._is_link_or_reparse(st):
+                        file_count += 1
+                        if st.st_mtime_ns > max_mtime:
+                            max_mtime = st.st_mtime_ns
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        dir_count += 1
+                        if st.st_mtime_ns > max_mtime:
+                            max_mtime = st.st_mtime_ns
+                        pending.append((current / entry.name, rel))
+                    elif stat.S_ISREG(st.st_mode):
+                        file_count += 1
+                        if st.st_mtime_ns > max_mtime:
+                            max_mtime = st.st_mtime_ns
+        except OSError:
+            continue
+
+    git_dir = repo / ".git"
+    head_mtime = _stat_mtime_ns(git_dir / "HEAD")
+    index_mtime = _stat_mtime_ns(git_dir / "index")
+    return (max_mtime, file_count, dir_count, head_mtime, index_mtime)
+
+
+def scan_root_signature(code_roots: list[Path], skip_publish: set[str]) -> tuple:
+    """Capture top-level loose files and non-repo/orphan directories in `code_roots`."""
+    skip_folded = {s.casefold() for s in skip_publish}
+    items: list[tuple[str, str, bool, int, int]] = []
+    for root in code_roots:
+        if not root.exists() or not root.is_dir():
+            continue
+        root_ignore = ignore_rules.read_root_ignore(root)
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name == ".codesync-trash":
+                        continue
+                    if name != ignore_rules.CODESYNC_IGNORE_FILENAME and name.startswith("."):
+                        continue
+                    if name != ignore_rules.CODESYNC_IGNORE_FILENAME and (
+                        name.casefold() in skip_folded or root_ignore.matches(name)
+                    ):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if reserved_names._is_link_or_reparse(st):
+                        continue
+                    is_dir = stat.S_ISDIR(st.st_mode)
+                    if is_dir:
+                        if name in publish.NEVER_PUBLISH_NAMES:
+                            continue
+                        has_git = (Path(entry.path) / ".git").exists()
+                        items.append((str(root), name, True, 1 if has_git else 0, st.st_mtime_ns if not has_git else 0))
+                    elif stat.S_ISREG(st.st_mode):
+                        items.append((str(root), name, False, st.st_size, st.st_mtime_ns))
+        except OSError:
+            continue
+    return tuple(sorted(items))
+
+
+def _repo_has_active_lock(repo: Path) -> bool:
+    git_dir = repo / ".git"
+    if (git_dir / "index.lock").exists():
+        return True
+    return git_ops.in_progress_operation(repo) is not None
+
+
+# ---------- Desktop notifications ----------
+
+_WIN_TOAST_PS = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$title = $env:CODESYNC_NOTIFY_TITLE; "
+    "$body = $env:CODESYNC_NOTIFY_BODY; "
+    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; "
+    "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+    "$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text></text><text></text></binding></visual></toast>'); "
+    "$nodes = $xml.GetElementsByTagName('text'); "
+    "$nodes.Item(0).AppendChild($xml.CreateTextNode($title)) > $null; "
+    "$nodes.Item(1).AppendChild($xml.CreateTextNode($body)) > $null; "
+    "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+    "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'"
+    ").Show($toast)"
+)
+
+
+def send_desktop_notification(title: str, message: str) -> bool:
+    """Best-effort native desktop notification via `proc.run` (never raises)."""
+    clean_title = (title or "codesync").strip()[:100]
+    clean_body = (message or "").strip()[:240]
+    try:
+        if sys.platform == "win32":
+            ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe") or "powershell.exe"
+            env = {
+                **os.environ,
+                "CODESYNC_NOTIFY_TITLE": clean_title,
+                "CODESYNC_NOTIFY_BODY": clean_body,
+            }
+            res = proc.run(
+                [ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _WIN_TOAST_PS],
+                timeout=proc.T_QUICK,
+                env=env,
+            )
+            return res.returncode == 0
+        if sys.platform == "darwin":
+            res = proc.run(
+                [
+                    "osascript",
+                    "-e", "on run argv",
+                    "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e", "end run",
+                    "--", clean_title, clean_body,
+                ],
+                timeout=proc.T_QUICK,
+            )
+            return res.returncode == 0
+        if sys.platform.startswith("linux"):
+            notify_bin = shutil.which("notify-send")
+            if not notify_bin:
+                return False
+            res = proc.run(
+                [notify_bin, "--app-name=codesync", "--", clean_title, clean_body],
+                timeout=proc.T_QUICK,
+            )
+            return res.returncode == 0
+    except Exception:
+        return False
+    return False
+
+
+# ---------- Screen lock / unlock detection ----------
+
+def _probe_screen_locked() -> bool | None:
+    """Best-effort screen-lock state probe on macOS and Linux (`None` if unknown)."""
+    try:
+        if sys.platform == "darwin":
+            ioreg_bin = "/usr/sbin/ioreg" if Path("/usr/sbin/ioreg").exists() else shutil.which("ioreg")
+            if not ioreg_bin:
+                return None
+            res = proc.run([ioreg_bin, "-n", "Root", "-d1", "-a"], timeout=proc.T_QUICK)
+            if res.returncode != 0 or not res.stdout:
+                return None
+            marker = "<key>CGSSessionScreenIsLocked</key>"
+            idx = res.stdout.find(marker)
+            if idx == -1:
+                return False
+            tail = res.stdout[idx + len(marker):idx + len(marker) + 120]
+            return "<true/>" in tail
+        if sys.platform.startswith("linux"):
+            loginctl = shutil.which("loginctl")
+            if not loginctl:
+                return None
+            sess = os.environ.get("XDG_SESSION_ID", "").strip() or "auto"
+            res = proc.run(
+                [loginctl, "show-session", sess, "-p", "LockedHint", "--value"],
+                timeout=proc.T_QUICK,
+            )
+            if res.returncode != 0:
+                return None
+            val = (res.stdout or "").strip().lower()
+            if val in {"yes", "true", "1"}:
+                return True
+            if val in {"no", "false", "0"}:
+                return False
+    except Exception:
+        return None
+    return None
+
+
+class _WindowsSessionWatcher:
+    """Zero-CPU Win32 `WM_WTSSESSION_CHANGE` listener for instant `Win+L` lock/unlock."""
+
+    WM_CLOSE = 0x0010
+    WM_DESTROY = 0x0002
+    WM_WTSSESSION_CHANGE = 0x02B1
+    WTS_SESSION_LOCK = 0x7
+    WTS_SESSION_UNLOCK = 0x8
+
+    def __init__(self) -> None:
+        self.locked_event = threading.Event()
+        self.unlocked_event = threading.Event()
+        self.wakeup_event = threading.Event()
+        self._ready = threading.Event()
+        self._hwnd = None
+        self._thread: threading.Thread | None = None
+        self._user32 = None
+        self.active = False
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        self._thread = threading.Thread(
+            target=self._run_message_loop, name="codesync-win-session", daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+        return self.active
+
+    def stop(self) -> None:
+        hwnd = self._hwnd
+        user32 = self._user32
+        if hwnd and user32 is not None:
+            try:
+                user32.PostMessageW(hwnd, self.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _run_message_loop(self) -> None:
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+            self._user32 = user32
+
+            wndproc_t = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
+            )
+
+            class WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wt.UINT),
+                    ("style", wt.UINT),
+                    ("lpfnWndProc", wndproc_t),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wt.HINSTANCE),
+                    ("hIcon", wt.HICON),
+                    ("hCursor", wt.HANDLE),
+                    ("hbrBackground", wt.HBRUSH),
+                    ("lpszMenuName", wt.LPCWSTR),
+                    ("lpszClassName", wt.LPCWSTR),
+                    ("hIconSm", wt.HICON),
+                ]
+
+            user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            user32.CreateWindowExW.argtypes = [
+                wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
+            ]
+            user32.CreateWindowExW.restype = wt.HWND
+            wtsapi32.WTSRegisterSessionNotification.argtypes = [wt.HWND, wt.DWORD]
+            wtsapi32.WTSRegisterSessionNotification.restype = wt.BOOL
+            wtsapi32.WTSUnRegisterSessionNotification.argtypes = [wt.HWND]
+            wtsapi32.WTSUnRegisterSessionNotification.restype = wt.BOOL
+
+            @wndproc_t
+            def _wnd_proc(hwnd, msg, wparam, lparam):
+                if msg == self.WM_WTSSESSION_CHANGE:
+                    code = int(wparam)
+                    if code == self.WTS_SESSION_LOCK:
+                        self.locked_event.set()
+                        self.wakeup_event.set()
+                    elif code == self.WTS_SESSION_UNLOCK:
+                        self.unlocked_event.set()
+                        self.wakeup_event.set()
+                    return 0
+                if msg == self.WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == self.WM_DESTROY:
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            hinst = kernel32.GetModuleHandleW(None)
+            cls_name = f"CodesyncSessionWatcher_{os.getpid()}_{time.time_ns()}"
+            cls = WNDCLASSEXW()
+            cls.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            cls.lpfnWndProc = _wnd_proc
+            cls.hInstance = hinst
+            cls.lpszClassName = cls_name
+            user32.RegisterClassExW(ctypes.byref(cls))
+
+            hwnd_message = wt.HWND(-3 & ((1 << (ctypes.sizeof(wt.HWND) * 8)) - 1))
+            hwnd = user32.CreateWindowExW(
+                0, cls.lpszClassName, "codesync-session", 0,
+                0, 0, 0, 0, hwnd_message, None, hinst, None,
+            )
+            if not hwnd:
+                self._ready.set()
+                return
+            self._hwnd = hwnd
+            self.active = bool(wtsapi32.WTSRegisterSessionNotification(hwnd, 0))
+            self._ready.set()
+            if not self.active:
+                user32.DestroyWindow(hwnd)
+                return
+
+            msg = wt.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            wtsapi32.WTSUnRegisterSessionNotification(hwnd)
+        except Exception:
+            self._ready.set()
+
+
+# ---------- Remote delta probe ----------
+
+def probe_remote_inventory(owner: str) -> dict[str, tuple[str, bool]] | None:
+    """Fetch lightweight `{name: (pushedAt, isArchived)}` map from GitHub."""
+    if not owner or not auth.gh_available():
+        return None
+    res = proc.run(
+        [
+            "gh", "repo", "list", owner,
+            "--limit", "1000",
+            "--json", "name,pushedAt,isArchived",
+        ],
+        timeout=proc.T_NET,
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        rows = json.loads(res.stdout or "[]")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    inventory: dict[str, tuple[str, bool]] = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("name"), str):
+            inventory[row["name"]] = (
+                str(row.get("pushedAt") or ""),
+                bool(row.get("isArchived", False)),
+            )
+    return inventory
+
+
+# ---------- Daemon engine ----------
+
+class DaemonEngine:
+    """Stateful hybrid local-debounce + remote-poll coordinator."""
+
+    def __init__(self) -> None:
+        self.initialized = False
+        self.repo_baselines: dict[str, tuple[int, int, int, int, int]] = {}
+        self.repo_paths: dict[str, Path] = {}
+        self.repo_last_change: dict[str, float] = {}
+        self.root_baseline: tuple | None = None
+        self.root_last_change: float | None = None
+        self.remote_cache: dict[str, tuple[str, bool]] | None = None
+        self.last_remote_check_mono: float = 0.0
+        self.last_full_sync_mono: float = 0.0
+        self.last_step_end_wall: float | None = None
+        self.prev_screen_locked: bool | None = None
+        self.synced_count: int = 0
+        self.started_at: str = _utc_now_iso()
+        self.last_local_scan_at: str | None = None
+        self.last_full_sync_at: str | None = None
+        self.last_result: str = "idle"
+        self.last_detail: str = "等待变更"
+        self.notified_at: dict[tuple[str, str], float] = {}
+
+    def _discover_repos(self, cfg: cfg_mod.Config) -> tuple[list[Path], dict[Path, set[str]]]:
+        roots = cfg.code_roots_expanded
+        top_repos = git_ops.find_repos(roots)
+        recurse = (cfg.submodules is None) or cfg.submodules.recurse
+        sub_skip = tuple(cfg.submodules.skip) if cfg.submodules else ()
+        exclude_map: dict[Path, set[str]] = {}
+        all_repos = list(top_repos)
+        if recurse and top_repos:
+            owners = git_ops.my_owners(cfg, top_repos)
+            nested = git_ops.find_nested_repos(top_repos, owners, skip=sub_skip)
+            embedded = [n for n in nested if not n.is_submodule]
+            for e in embedded:
+                exclude_map.setdefault(e.outer, set()).add(e.rel)
+            all_repos.extend(e.path for e in embedded if e.pushable)
+        return all_repos, exclude_map
+
+    def _refresh_baselines(self, cfg: cfg_mod.Config) -> None:
+        all_repos, exclude_map = self._discover_repos(cfg)
+        pub_skip = set(cfg.publish.skip) if cfg.publish else set()
+        new_baselines: dict[str, tuple[int, int, int, int, int]] = {}
+        new_paths: dict[str, Path] = {}
+        for repo in all_repos:
+            key = shadow_wip.normalize_repo_key(repo)
+            new_baselines[key] = scan_repo_signature(repo, skip_rel_dirs=exclude_map.get(repo))
+            new_paths[key] = repo
+        self.repo_baselines = new_baselines
+        self.repo_paths = new_paths
+        self.root_baseline = scan_root_signature(cfg.code_roots_expanded, pub_skip)
+
+    def _notify_followups(self, items: list[followups.Followup], *, enabled: bool) -> None:
+        if not enabled or not items:
+            return
+        now = time.monotonic()
+        for item in items:
+            if item.kind not in _NOTIFY_KINDS:
+                continue
+            key = (item.kind, item.title)
+            prev = self.notified_at.get(key)
+            if prev is not None and (now - prev) < NOTIFICATION_COOLDOWN_SEC:
+                continue
+            self.notified_at[key] = now
+            first_line = (item.detail.splitlines() or ["请运行 codesync sync 查看详情"])[0]
+            send_desktop_notification(f"codesync: {item.title}", first_line)
+
+    def _persist_state(self) -> None:
+        pending = sorted(
+            self.repo_paths[k].name if k in self.repo_paths else Path(k).name
+            for k in self.repo_last_change
+        )
+        save_daemon_state({
+            "pid": os.getpid(),
+            "started_at": self.started_at,
+            "last_heartbeat_at": _utc_now_iso(),
+            "last_local_scan_at": self.last_local_scan_at,
+            "last_full_sync_at": self.last_full_sync_at,
+            "last_result": self.last_result,
+            "last_detail": self.last_detail,
+            "synced_count": self.synced_count,
+            "pending_repos": pending,
+        })
+
+    def _run_full_cycle(self, cfg: cfg_mod.Config, reason: str, now_mono: float) -> int:
+        log_daemon(f"触发全量静默同步 ({reason})")
+        with daemon_sync_mutex() as locked:
+            if not locked:
+                log_daemon("已有同步任务在运行，跳过本轮全量同步")
+                return 0
+            rc = sync_mod.run_sync(daemon_mode=True, interactive=False)
+            drained = followups.last_printed()
+            daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
+            self._notify_followups(drained, enabled=daemon_cfg.notifications)
+            self.last_full_sync_mono = now_mono
+            self.last_remote_check_mono = now_mono
+            self.last_full_sync_at = _utc_now_iso()
+            self.repo_last_change.clear()
+            self.root_last_change = None
+            self._refresh_baselines(cfg)
+            if cfg.auto_clone and cfg.auto_clone.owner:
+                probed = probe_remote_inventory(cfg.auto_clone.owner)
+                if probed is not None:
+                    self.remote_cache = probed
+            self.synced_count += 1
+            if rc == 0:
+                self.last_result = "warning" if drained else "ok"
+                self.last_detail = f"全量同步完成 ({reason})"
+                log_daemon(self.last_detail)
+            else:
+                self.last_result = "error"
+                self.last_detail = f"全量同步返回码 {rc} ({reason})"
+                log_daemon(self.last_detail)
+            return rc
+
+    def _run_settled_repos_cycle(
+        self, cfg: cfg_mod.Config, settled_keys: list[str], now_mono: float,
+    ) -> int:
+        repos = [self.repo_paths[k] for k in settled_keys if k in self.repo_paths]
+        if not repos:
+            for k in settled_keys:
+                self.repo_last_change.pop(k, None)
+            return 0
+
+        names = ", ".join(r.name for r in repos[:5])
+        if len(repos) > 5:
+            names += f" 等 {len(repos)} 个"
+        log_daemon(f"本地防抖到期，同步仓库: {names}")
+
+        with daemon_sync_mutex() as locked:
+            if not locked:
+                return 0
+            from codesync.updater import enforce_up_to_date
+            if not enforce_up_to_date(cfg.update):
+                self.last_result = "error"
+                self.last_detail = "codesync 版本过旧，后台同步暂停（请运行 codesync -U）"
+                log_daemon(self.last_detail)
+                return 1
+
+            followups.clear()
+            sync_cfg = cfg.sync or cfg_mod.SyncConfig()
+            stall_enabled = sync_cfg.stall_bytes_per_sec > 0 and sync_cfg.stall_seconds > 0
+            git_transport.configure_http_stall_detection(
+                bytes_per_sec=sync_cfg.stall_bytes_per_sec,
+                seconds=sync_cfg.stall_seconds,
+            )
+            transport = git_transport.configure_ssh_command(
+                multiplex_enabled=sync_cfg.ssh_multiplex,
+                known_hosts_enabled=sync_cfg.github_known_hosts,
+                stall_seconds=sync_cfg.stall_seconds if stall_enabled else 0,
+            )
+            net_workers = sync_cfg.net_workers or git_ops.default_net_workers(
+                multiplexed=transport.mux.enabled,
+            )
+            _, exclude_map = self._discover_repos(cfg)
+            commit_cfg = cfg.commit or cfg_mod.CommitConfig()
+            pull_cfg = cfg.pull or cfg_mod.PullConfig()
+            skip_commit = set(commit_cfg.skip)
+
+            try:
+                if commit_cfg.enabled and commit_cfg.mode == "shadow":
+                    shadow_wip.parallel_shadow_sync(
+                        repos,
+                        set(repos),
+                        max_workers=net_workers,
+                        skip_names=skip_commit,
+                        do_pull=True,
+                        do_push=True,
+                        rebase=pull_cfg.rebase,
+                        exclude_map=exclude_map,
+                    )
+                else:
+                    if commit_cfg.enabled:
+                        git_ops.auto_commit_dirty(
+                            repos, skip_commit, max_workers=net_workers, exclude_map=exclude_map,
+                        )
+                    git_ops.parallel_op(repos, "push", max_workers=net_workers)
+            finally:
+                git_transport.close_github_master(transport.mux)
+
+            drained = followups.drain()
+            daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
+            self._notify_followups(drained, enabled=daemon_cfg.notifications)
+            for k in settled_keys:
+                self.repo_last_change.pop(k, None)
+            self._refresh_baselines(cfg)
+            self.synced_count += 1
+            self.last_result = "warning" if drained else "ok"
+            self.last_detail = f"已静默同步 {names}"
+            log_daemon(self.last_detail)
+            return 0
+
+    def step(
+        self,
+        *,
+        now_mono: float | None = None,
+        now_wall: float | None = None,
+        force_full: bool = False,
+        session_locked: bool = False,
+        session_unlocked: bool = False,
+    ) -> int:
+        """Execute one daemon tick; safe to call directly in tests."""
+        mono = time.monotonic() if now_mono is None else now_mono
+        wall = time.time() if now_wall is None else now_wall
+
+        try:
+            cfg = cfg_mod.load()
+        except Exception as exc:
+            self.last_result = "error"
+            self.last_detail = f"读取配置失败: {exc}"
+            log_daemon(self.last_detail)
+            self._persist_state()
+            return 2
+
+        root_problems = cfg_mod.code_root_problems(cfg)
+        if root_problems:
+            self.last_result = "warning"
+            self.last_detail = f"code_roots 暂不可用: {root_problems[0].reason}"
+            log_daemon(self.last_detail)
+            self._persist_state()
+            return 0
+
+        daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
+        poll_sec = max(1, daemon_cfg.poll_seconds)
+        debounce_sec = max(0, daemon_cfg.debounce_seconds)
+        remote_sec = max(30, daemon_cfg.remote_interval_seconds)
+
+        if not session_locked and not session_unlocked and sys.platform != "win32":
+            probed_lock = _probe_screen_locked()
+            if probed_lock is not None:
+                if self.prev_screen_locked is False and probed_lock is True:
+                    session_locked = True
+                elif self.prev_screen_locked is True and probed_lock is False:
+                    session_unlocked = True
+                self.prev_screen_locked = probed_lock
+
+        wake_detected = bool(session_unlocked)
+        if session_unlocked:
+            log_daemon("检测到屏幕解锁，立即检查 GitHub 远端更新")
+        elif self.last_step_end_wall is not None:
+            wall_delta = wall - self.last_step_end_wall
+            if wall_delta > (poll_sec + WAKE_JUMP_THRESHOLD_SEC):
+                wake_detected = True
+                log_daemon(f"检测到系统休眠唤醒（时钟跳跃 {wall_delta:.0f}s），准备检查远端更新")
+        self.last_local_scan_at = _utc_now_iso()
+
+        try:
+            if session_locked:
+                self.initialized = True
+                log_daemon("检测到屏幕锁定，跳过防抖立即快推本地草稿")
+                rc = flush_daemon(quiet=True)
+                self.repo_last_change.clear()
+                self.root_last_change = None
+                self._refresh_baselines(cfg)
+                self.synced_count += 1
+                self.last_result = "ok" if rc == 0 else "error"
+                self.last_detail = "锁屏自动快推完成" if rc == 0 else f"锁屏快推返回码 {rc}"
+                self._persist_state()
+                return rc
+
+            return self._step_inner(
+                cfg=cfg,
+                mono=mono,
+                debounce_sec=debounce_sec,
+                remote_sec=remote_sec,
+                wake_detected=wake_detected,
+                force_full=force_full,
+            )
+        finally:
+            self.last_step_end_wall = time.time() if now_wall is None else wall
+
+    def _step_inner(
+        self,
+        *,
+        cfg: cfg_mod.Config,
+        mono: float,
+        debounce_sec: int,
+        remote_sec: int,
+        wake_detected: bool,
+        force_full: bool,
+    ) -> int:
+
+        if force_full or not self.initialized:
+            self.initialized = True
+            rc = self._run_full_cycle(
+                cfg, "手动单次同步" if force_full else "守护进程启动首轮对齐", mono,
+            )
+            self._persist_state()
+            return rc
+
+        # 1. Local signature scan
+        all_repos, exclude_map = self._discover_repos(cfg)
+        pub_skip = set(cfg.publish.skip) if cfg.publish else set()
+        current_keys: set[str] = set()
+        for repo in all_repos:
+            key = shadow_wip.normalize_repo_key(repo)
+            current_keys.add(key)
+            self.repo_paths[key] = repo
+            sig = scan_repo_signature(repo, skip_rel_dirs=exclude_map.get(repo))
+            prev_sig = self.repo_baselines.get(key)
+            if prev_sig is None or sig != prev_sig:
+                self.repo_baselines[key] = sig
+                self.repo_last_change[key] = mono
+
+        # Prune vanished repos (triggers root signature change as well)
+        vanished = set(self.repo_baselines) - current_keys
+        for key in vanished:
+            self.repo_baselines.pop(key, None)
+            self.repo_paths.pop(key, None)
+            self.repo_last_change.pop(key, None)
+
+        root_sig = scan_root_signature(cfg.code_roots_expanded, pub_skip)
+        if self.root_baseline is None or root_sig != self.root_baseline or vanished:
+            self.root_baseline = root_sig
+            self.root_last_change = mono
+
+        # 2. Root-level changes (new folder, Explorer rename, root loose file)
+        root_debounce = min(debounce_sec, 30)
+        if self.root_last_change is not None and (mono - self.root_last_change) >= root_debounce:
+            rc = self._run_full_cycle(cfg, "根目录结构或散落文件变更", mono)
+            self._persist_state()
+            return rc
+
+        # 3. Settled per-repo worktree changes
+        settled: list[str] = []
+        for key, chg_mono in list(self.repo_last_change.items()):
+            if (mono - chg_mono) < debounce_sec:
+                continue
+            repo_path = self.repo_paths.get(key)
+            if repo_path is None:
+                self.repo_last_change.pop(key, None)
+                continue
+            if _repo_has_active_lock(repo_path):
+                log_daemon(f"仓库 {repo_path.name} 存在活跃 Git 锁或未完成合并，延后同步")
+                continue
+            settled.append(key)
+
+        if settled:
+            rc = self._run_settled_repos_cycle(cfg, settled, mono)
+            self._persist_state()
+            return rc
+
+        # 4. Wake-from-sleep or periodic remote delta poll
+        if wake_detected or (mono - self.last_remote_check_mono) >= remote_sec:
+            self.last_remote_check_mono = mono
+            owner = cfg.auto_clone.owner if cfg.auto_clone else ""
+            if owner:
+                probed = probe_remote_inventory(owner)
+                if probed is not None and probed != self.remote_cache:
+                    self.remote_cache = probed
+                    rc = self._run_full_cycle(
+                        cfg, "休眠唤醒远端变更" if wake_detected else "检测到 GitHub 远端变更", mono,
+                    )
+                    self._persist_state()
+                    return rc
+                if wake_detected:
+                    rc = self._run_full_cycle(cfg, "休眠唤醒全量校准", mono)
+                    self._persist_state()
+                    return rc
+            if (mono - self.last_full_sync_mono) >= FULL_SYNC_BACKSTOP_SEC:
+                rc = self._run_full_cycle(cfg, "定时全量兜底校准", mono)
+                self._persist_state()
+                return rc
+
+        self._persist_state()
+        return 0
+
+
+# ---------- CLI entrypoints ----------
+
+def run_daemon(*, once: bool = False) -> int:
+    """Run the background sync daemon (`--once` runs one cycle and exits)."""
+    git_transport.configure_github_ssh_over_443()
+    git_transport.configure_http_stall_detection()
+
+    if once:
+        engine = DaemonEngine()
+        return engine.step(force_full=True)
+
+    lock = DaemonSingleInstanceLock()
+    if not lock.acquire():
+        running, pid = is_daemon_running()
+        pid_note = f" (PID {pid})" if pid else ""
+        output.info(f"codesync 守护进程已在后台运行{pid_note}。")
+        return 0
+
+    stop_requested = False
+    session_watcher = _WindowsSessionWatcher()
+
+    def _request_stop(signum, frame) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        session_watcher.wakeup_event.set()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _request_stop)
+            except (OSError, ValueError):
+                pass
+
+    watcher_ok = session_watcher.start()
+    engine = DaemonEngine()
+    watcher_note = "，已启用 Win+L 锁屏实时监听" if watcher_ok else ""
+    log_daemon(f"codesync daemon 启动 (PID {os.getpid()}){watcher_note}")
+    try:
+        while not stop_requested:
+            locked_now = session_watcher.locked_event.is_set()
+            unlocked_now = session_watcher.unlocked_event.is_set()
+            if locked_now:
+                session_watcher.locked_event.clear()
+            if unlocked_now:
+                session_watcher.unlocked_event.clear()
+            session_watcher.wakeup_event.clear()
+
+            engine.step(session_locked=locked_now, session_unlocked=unlocked_now)
+            try:
+                cfg = cfg_mod.load()
+                sleep_sec = max(1, (cfg.daemon.poll_seconds if cfg.daemon else 15))
+            except Exception:
+                sleep_sec = 15
+            end_mono = time.monotonic() + sleep_sec
+            while not stop_requested and time.monotonic() < end_mono:
+                if session_watcher.wakeup_event.wait(
+                    timeout=min(1.0, max(0.05, end_mono - time.monotonic())),
+                ):
+                    break
+    finally:
+        session_watcher.stop()
+        log_daemon("codesync daemon 正常退出")
+        lock.release()
+    return 0
+
+
+def flush_daemon(*, quiet: bool = False) -> int:
+    """Immediately upload local uncommitted drafts, new folders, and root files."""
+    git_transport.configure_github_ssh_over_443()
+    git_transport.configure_http_stall_detection()
+
+    with daemon_sync_mutex(timeout_sec=60.0) as locked:
+        if not locked:
+            if not quiet:
+                output.warn("后台正在执行另一轮同步，本次 flush 已跳过。")
+            return 1
+
+        cfg = cfg_mod.load()
+        from codesync.updater import enforce_up_to_date
+        if not enforce_up_to_date(cfg.update):
+            return 1
+
+        sync_cfg = cfg.sync or cfg_mod.SyncConfig()
+        stall_enabled = sync_cfg.stall_bytes_per_sec > 0 and sync_cfg.stall_seconds > 0
+        git_transport.configure_http_stall_detection(
+            bytes_per_sec=sync_cfg.stall_bytes_per_sec,
+            seconds=sync_cfg.stall_seconds,
+        )
+        transport = git_transport.configure_ssh_command(
+            multiplex_enabled=sync_cfg.ssh_multiplex,
+            known_hosts_enabled=sync_cfg.github_known_hosts,
+            stall_seconds=sync_cfg.stall_seconds if stall_enabled else 0,
+        )
+        net_workers = sync_cfg.net_workers or git_ops.default_net_workers(
+            multiplexed=transport.mux.enabled,
+        )
+        local_workers = sync_cfg.local_workers or git_ops.default_local_workers()
+        roots = cfg.code_roots_expanded
+        followups.clear()
+
+        try:
+            output.section("即时推送本地工作区 (daemon flush)")
+            if cfg.publish is not None:
+                publish.publish_orphans(cfg, quiet_confirm=True)
+
+            if cfg.auto_clone and cfg.auto_clone.owner:
+                root_files.sync_root_loose_files(
+                    cfg, do_pull=True, do_push=True,
+                )
+
+            top_repos = git_ops.find_repos(roots)
+            recurse = (cfg.submodules is None) or cfg.submodules.recurse
+            sub_skip = tuple(cfg.submodules.skip) if cfg.submodules else ()
+            exclude_map: dict[Path, set[str]] = {}
+            writable_repos = list(top_repos)
+            if recurse and top_repos:
+                owners = git_ops.my_owners(cfg, top_repos)
+                nested = git_ops.find_nested_repos(top_repos, owners, skip=sub_skip)
+                embedded = [n for n in nested if not n.is_submodule]
+                for e in embedded:
+                    exclude_map.setdefault(e.outer, set()).add(e.rel)
+                writable_repos.extend(e.path for e in embedded if e.pushable)
+
+            commit_cfg = cfg.commit or cfg_mod.CommitConfig()
+            skip_commit = set(commit_cfg.skip)
+            if commit_cfg.enabled and writable_repos and commit_cfg.mode == "shadow":
+                wip_state = shadow_wip.load_wip_state()
+                entries = wip_state.get("Entries", {})
+                tracked_repo_keys = {k.split("::", 1)[0] for k in entries}
+                dirty_or_tracked = [
+                    r for r in writable_repos
+                    if (
+                        shadow_wip.normalize_repo_key(r) in tracked_repo_keys
+                        or git_ops._is_dirty(r)
+                        or git_ops._needs_push(r)
+                    )
+                ]
+                if dirty_or_tracked:
+                    shadow_wip.parallel_shadow_sync(
+                        dirty_or_tracked,
+                        set(dirty_or_tracked),
+                        max_workers=net_workers,
+                        skip_names=skip_commit,
+                        do_pull=False,
+                        do_push=True,
+                        exclude_map=exclude_map,
+                    )
+            else:
+                if commit_cfg.enabled and writable_repos:
+                    git_ops.auto_commit_dirty(
+                        writable_repos, skip_commit,
+                        max_workers=local_workers, exclude_map=exclude_map,
+                    )
+                if writable_repos:
+                    git_ops.parallel_op(writable_repos, "push", max_workers=net_workers)
+            log_daemon("daemon flush 完成")
+        finally:
+            git_transport.close_github_master(transport.mux)
+            followups.print_followups()
+    return 0
+
+
+# ---------- OS service registration (install / uninstall / status) ----------
+
+def _codesync_src_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def _windows_pythonw() -> Path:
+    exe = Path(sys.executable)
+    candidate = exe.with_name("pythonw.exe")
+    if candidate.exists():
+        return candidate
+    return exe
+
+
+def _windows_launcher_path() -> Path:
+    return paths.config_dir() / "run_daemon.pyw"
+
+
+def _windows_flush_launcher_path() -> Path:
+    return paths.config_dir() / "run_flush.pyw"
+
+
+def _windows_lock_xml_path() -> Path:
+    return paths.config_dir() / "lock_task.xml"
+
+
+def _write_windows_pyw(target: Path, subcommand: str) -> Path:
+    paths.ensure_config_dir()
+    src_root = str(_codesync_src_root())
+    path_env = os.environ.get("PATH", "")
+    script = (
+        "import os, sys\n"
+        f"src_root = {src_root!r}\n"
+        "if src_root not in sys.path:\n"
+        "    sys.path.insert(0, src_root)\n"
+        f"extra_path = {path_env!r}\n"
+        "if extra_path and extra_path not in os.environ.get('PATH', ''):\n"
+        "    os.environ['PATH'] = extra_path + os.pathsep + os.environ.get('PATH', '')\n"
+        "from codesync.cli import main\n"
+        f"raise SystemExit(main(['daemon', {subcommand!r}]))\n"
+    )
+    target.write_text(script, encoding="utf-8", newline="\n")
+    return target
+
+
+def _write_windows_launcher() -> Path:
+    return _write_windows_pyw(_windows_launcher_path(), "run")
+
+
+def _write_windows_lock_task_xml(pythonw: Path, flush_launcher: Path) -> Path:
+    xml_path = _windows_lock_xml_path()
+    cmd_escaped = xml_escape(str(pythonw))
+    arg_escaped = xml_escape(f'"{flush_launcher}"')
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <Triggers>\n"
+        "    <SessionStateChangeTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        "      <StateChange>SessionLock</StateChange>\n"
+        "    </SessionStateChangeTrigger>\n"
+        "  </Triggers>\n"
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        f"      <Command>{cmd_escaped}</Command>\n"
+        f"      <Arguments>{arg_escaped}</Arguments>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+    xml_path.write_text(xml_body, encoding="utf-16")
+    return xml_path
+
+
+def _macos_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LABEL}.plist"
+
+
+def _linux_unit_path() -> Path:
+    return Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT_NAME
+
+
+def install_daemon() -> int:
+    """Register and immediately start the user-session background daemon."""
+    paths.ensure_config_dir()
+    src_root = str(_codesync_src_root())
+    current_path = os.environ.get("PATH", "")
+
+    if sys.platform == "win32":
+        pythonw = _windows_pythonw()
+        launcher = _write_windows_launcher()
+        flush_launcher = _write_windows_pyw(_windows_flush_launcher_path(), "flush")
+        lock_xml = _write_windows_lock_task_xml(pythonw, flush_launcher)
+        task_cmd = f'"{pythonw}" "{launcher}"'
+        create = proc.run(
+            [
+                "schtasks", "/Create", "/F",
+                "/SC", "ONLOGON",
+                "/TN", WINDOWS_TASK_NAME,
+                "/TR", task_cmd,
+            ],
+            timeout=proc.T_LOCAL,
+        )
+        if create.returncode != 0:
+            detail = (create.stderr or create.stdout or "").strip()
+            output.err(f"注册 Windows 计划任务失败: {detail}")
+            return 1
+        lock_hook = proc.run(
+            [
+                "schtasks", "/Create", "/F",
+                "/TN", WINDOWS_LOCK_TASK_NAME,
+                "/XML", str(lock_xml),
+            ],
+            timeout=proc.T_LOCAL,
+        )
+        lock_hook_ok = lock_hook.returncode == 0
+        start = proc.run(
+            ["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME],
+            timeout=proc.T_LOCAL,
+        )
+        if start.returncode != 0:
+            detail = (start.stderr or start.stdout or "").strip()
+            output.warn(f"计划任务已注册，但立即启动返回非零: {detail}")
+        output.good(f"已安装并启动 Windows 后台守护任务 ({WINDOWS_TASK_NAME})。")
+        if lock_hook_ok:
+            output.good(f"已启用 Win+L 锁屏自动快推钩子 ({WINDOWS_LOCK_TASK_NAME} + 进程内实时监听)。")
+        else:
+            output.detail("  锁屏自动快推：由守护进程内 Win+L 实时监听提供")
+        output.detail(f"  启动器: {launcher}")
+        output.detail(f"  日志:   {paths.daemon_log_file()}")
+        return 0
+
+    if sys.platform == "darwin":
+        plist_path = _macos_plist_path()
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        plist_data = {
+            "Label": MACOS_LABEL,
+            "ProgramArguments": [sys.executable, "-m", "codesync", "daemon", "run"],
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "StandardOutPath": str(paths.daemon_log_file()),
+            "StandardErrorPath": str(paths.daemon_log_file()),
+            "EnvironmentVariables": {
+                "PATH": current_path,
+                "PYTHONPATH": src_root,
+            },
+        }
+        plist_path.write_bytes(plistlib.dumps(plist_data))
+        proc.run(["launchctl", "unload", str(plist_path)], timeout=proc.T_LOCAL)
+        load = proc.run(["launchctl", "load", "-w", str(plist_path)], timeout=proc.T_LOCAL)
+        if load.returncode != 0:
+            detail = (load.stderr or load.stdout or "").strip()
+            output.err(f"加载 macOS LaunchAgent 失败: {detail}")
+            return 1
+        output.good(f"已安装并启动 macOS LaunchAgent ({MACOS_LABEL})。")
+        output.detail(f"  配置: {plist_path}")
+        output.detail(f"  日志: {paths.daemon_log_file()}")
+        return 0
+
+    unit_path = _linux_unit_path()
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_text = (
+        "[Unit]\n"
+        "Description=codesync zero-sense background sync daemon\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'ExecStart="{sys.executable}" -m codesync daemon run\n'
+        "Restart=always\n"
+        "RestartSec=10\n"
+        f'Environment="PATH={current_path}"\n'
+        f'Environment="PYTHONPATH={src_root}"\n\n'
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    unit_path.write_text(unit_text, encoding="utf-8", newline="\n")
+    proc.run(["systemctl", "--user", "daemon-reload"], timeout=proc.T_LOCAL)
+    enable = proc.run(
+        ["systemctl", "--user", "enable", "--now", LINUX_UNIT_NAME],
+        timeout=proc.T_LOCAL,
+    )
+    if enable.returncode != 0:
+        detail = (enable.stderr or enable.stdout or "").strip()
+        output.err(f"启用 systemd 用户服务失败: {detail}")
+        return 1
+    output.good(f"已安装并启动 systemd 用户服务 ({LINUX_UNIT_NAME})。")
+    output.detail(f"  配置: {unit_path}")
+    output.detail(f"  日志: {paths.daemon_log_file()}")
+    return 0
+
+
+def uninstall_daemon() -> int:
+    """Stop and unregister the user-session background daemon."""
+    if sys.platform == "win32":
+        proc.run(["schtasks", "/End", "/TN", WINDOWS_TASK_NAME], timeout=proc.T_LOCAL)
+        delete = proc.run(
+            ["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME],
+            timeout=proc.T_LOCAL,
+        )
+        proc.run(["schtasks", "/End", "/TN", WINDOWS_LOCK_TASK_NAME], timeout=proc.T_LOCAL)
+        proc.run(
+            ["schtasks", "/Delete", "/F", "/TN", WINDOWS_LOCK_TASK_NAME],
+            timeout=proc.T_LOCAL,
+        )
+        for extra_file in (
+            _windows_launcher_path(),
+            _windows_flush_launcher_path(),
+            _windows_lock_xml_path(),
+        ):
+            try:
+                extra_file.unlink()
+            except OSError:
+                pass
+        if delete.returncode != 0:
+            detail = (delete.stderr or delete.stdout or "").strip()
+            if "cannot find" not in detail.lower() and "找不到" not in detail:
+                output.warn(f"移除计划任务返回提示: {detail}")
+        output.good(f"已卸载 Windows 后台守护与锁屏快推任务 ({WINDOWS_TASK_NAME} / {WINDOWS_LOCK_TASK_NAME})。")
+        return 0
+
+    if sys.platform == "darwin":
+        plist_path = _macos_plist_path()
+        if plist_path.exists():
+            proc.run(["launchctl", "unload", "-w", str(plist_path)], timeout=proc.T_LOCAL)
+            try:
+                plist_path.unlink()
+            except OSError:
+                pass
+        output.good(f"已卸载 macOS LaunchAgent ({MACOS_LABEL})。")
+        return 0
+
+    unit_path = _linux_unit_path()
+    proc.run(["systemctl", "--user", "disable", "--now", LINUX_UNIT_NAME], timeout=proc.T_LOCAL)
+    if unit_path.exists():
+        try:
+            unit_path.unlink()
+        except OSError:
+            pass
+    proc.run(["systemctl", "--user", "daemon-reload"], timeout=proc.T_LOCAL)
+    output.good(f"已卸载 systemd 用户服务 ({LINUX_UNIT_NAME})。")
+    return 0
+
+
+def status_daemon() -> int:
+    """Print registration status, live lock state, and recent sync summary."""
+    output.section("后台守护进程状态 (codesync daemon)")
+
+    registered = False
+    reg_detail = ""
+    lock_hook_note = ""
+    if sys.platform == "win32":
+        res = proc.run(
+            ["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST"],
+            timeout=proc.T_QUICK,
+        )
+        registered = res.returncode == 0
+        reg_detail = WINDOWS_TASK_NAME if registered else "未注册 Windows 计划任务"
+        lock_res = proc.run(
+            ["schtasks", "/Query", "/TN", WINDOWS_LOCK_TASK_NAME, "/FO", "LIST"],
+            timeout=proc.T_QUICK,
+        )
+        if lock_res.returncode == 0:
+            lock_hook_note = output.hilite(f"已安装（{WINDOWS_LOCK_TASK_NAME} + 进程内实时监听）", "green")
+        else:
+            lock_hook_note = output.hilite("进程内实时监听（运行中生效）", "cyan")
+    elif sys.platform == "darwin":
+        plist_path = _macos_plist_path()
+        registered = plist_path.exists()
+        reg_detail = str(plist_path) if registered else "未安装 LaunchAgent"
+        lock_hook_note = output.hilite("已内置（锁屏边缘自动快推）", "green") if registered else output.hilite("随守护启用", "gray")
+    else:
+        unit_path = _linux_unit_path()
+        registered = unit_path.exists()
+        reg_detail = str(unit_path) if registered else "未安装 systemd 用户服务"
+        lock_hook_note = output.hilite("已内置（LockedHint 自动快推）", "green") if registered else output.hilite("随守护启用", "gray")
+
+    running, pid = is_daemon_running()
+    state_data = load_daemon_state()
+
+    reg_str = output.hilite("已安装", "green") if registered else output.hilite("未安装", "yellow")
+    run_str = (
+        output.hilite(f"运行中 (PID {pid})", "green")
+        if running and pid
+        else (output.hilite("运行中", "green") if running else output.hilite("未运行", "gray"))
+    )
+    output.info(f"  开机自启: {reg_str}（{reg_detail}）")
+    output.info(f"  锁屏快推: {lock_hook_note}")
+    output.info(f"  当前进程: {run_str}")
+
+    if state_data:
+        output.info(f"  最近心跳: {state_data.get('last_heartbeat_at', '-')}")
+        output.info(f"  最近扫描: {state_data.get('last_local_scan_at') or '-'}")
+        output.info(f"  最近全量: {state_data.get('last_full_sync_at') or '-'}")
+        output.info(f"  累计同步: {state_data.get('synced_count', 0)} 次")
+        output.info(f"  最近结果: {state_data.get('last_result', '-')} —— {state_data.get('last_detail', '-')}")
+        pending = state_data.get("pending_repos") or []
+        if pending:
+            output.info(f"  防抖等待: {', '.join(pending)}")
+    else:
+        output.detail("  （尚无守护进程运行记录；可执行 codesync daemon install 启用）")
+
+    output.detail(f"  日志文件: {paths.daemon_log_file()}")
+    return 0

@@ -13,6 +13,7 @@ These tests run on every OS, so the Windows-only gate is forced on through
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path, PureWindowsPath
 
@@ -39,6 +40,47 @@ def _clean_followups():
     followups.clear()
     yield
     followups.clear()
+
+
+_WIN_RESERVED_CLEANUP: list[tuple[str, bool]] = []
+
+
+def _ext_win(path: Path) -> str:
+    raw = str(path.absolute())
+    return raw if raw.startswith("\\\\?\\") else "\\\\?\\" + raw
+
+
+def _write_reserved(path: Path, text: str = "x") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt" and reserved_names.is_reserved(path.name):
+        ext = _ext_win(path)
+        Path(ext).write_text(text, encoding="utf-8")
+        _WIN_RESERVED_CLEANUP.append((ext, False))
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
+def _symlink_reserved_dir(link: Path, target: Path) -> None:
+    if os.name == "nt" and reserved_names.is_reserved(link.name):
+        ext = _ext_win(link)
+        os.symlink(str(target), ext, target_is_directory=True)
+        _WIN_RESERVED_CLEANUP.append((ext, True))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_win_reserved_files():
+    yield
+    while _WIN_RESERVED_CLEANUP:
+        ext, is_dir = _WIN_RESERVED_CLEANUP.pop()
+        try:
+            if is_dir:
+                os.rmdir(ext)
+            else:
+                os.unlink(ext)
+        except OSError:
+            pass
 
 
 @pytest.fixture
@@ -84,12 +126,12 @@ def test_delete_command_keeps_existing_prefix():
 
 
 def test_find_reserved_is_recursive_and_skips_dot_git(tmp_path):
-    (tmp_path / "nul").write_text("x", encoding="utf-8")
+    _write_reserved(tmp_path / "nul", "x")
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "CON.txt").write_text("x", encoding="utf-8")
+    _write_reserved(tmp_path / "src" / "CON.txt", "x")
     (tmp_path / "src" / "main.py").write_text("x", encoding="utf-8")
     (tmp_path / ".git").mkdir()
-    (tmp_path / ".git" / "nul").write_text("x", encoding="utf-8")
+    _write_reserved(tmp_path / ".git" / "nul", "x")
     found = reserved_names.find_reserved(tmp_path)
     assert sorted(found) == sorted([tmp_path / "nul", tmp_path / "src" / "CON.txt"])
 
@@ -98,7 +140,7 @@ def test_only_reserved(tmp_path):
     d = tmp_path / "d"
     d.mkdir()
     assert reserved_names.only_reserved(d) is False  # empty is not "junk-only"
-    (d / "nul").write_text("83 bytes of error text", encoding="utf-8")
+    _write_reserved(d / "nul", "83 bytes of error text")
     (d / "empty-sub").mkdir()
     assert reserved_names.only_reserved(d) is True
     (d / "empty-sub" / "real.txt").write_text("x", encoding="utf-8")
@@ -148,7 +190,7 @@ def test_auto_commit_excludes_reserved_file_and_commits_the_rest(tmp_path, windo
     repo = tmp_path / "repo-a"
     _init_repo(repo)
     (repo / "new.txt").write_text("real work", encoding="utf-8")
-    (repo / "nul").write_text("junk", encoding="utf-8")
+    _write_reserved(repo / "nul", "junk")
 
     committed = git_ops.auto_commit_dirty([repo], skip_names=set())
 
@@ -167,7 +209,7 @@ def test_auto_commit_reserved_file_in_subdirectory(tmp_path, windows_git_add):
     _init_repo(repo)
     (repo / "src").mkdir()
     (repo / "src" / "main.py").write_text("x", encoding="utf-8")
-    (repo / "src" / "NUL.txt").write_text("junk", encoding="utf-8")
+    _write_reserved(repo / "src" / "NUL.txt", "junk")
 
     assert git_ops.auto_commit_dirty([repo], skip_names=set()) == ["repo-a"]
     tracked = _tracked(repo)
@@ -182,7 +224,7 @@ def test_auto_commit_only_reserved_file_commits_nothing_but_reports(
 ):
     repo = tmp_path / "repo-a"
     _init_repo(repo)
-    (repo / "nul").write_text("junk", encoding="utf-8")
+    _write_reserved(repo / "nul", "junk")
 
     assert git_ops.auto_commit_dirty([repo], skip_names=set()) == []
     assert _tracked(repo) == {"README.md"}
@@ -219,6 +261,7 @@ def test_auto_commit_other_add_failure_is_not_retried(tmp_path, monkeypatch, win
     assert _reserved_followups() == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Git for Windows cannot index reserved DOS device names")
 def test_auto_commit_unchanged_off_windows(tmp_path, monkeypatch):
     monkeypatch.setattr(reserved_names, "applies", lambda: False)
     repo = tmp_path / "repo-a"
@@ -236,8 +279,7 @@ def _dir(parent: Path, name: str, files: list[str]) -> Path:
     d.mkdir()
     for f in files:
         target = d / f
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("x", encoding="utf-8")
+        _write_reserved(target, "x")
     return d
 
 
@@ -340,7 +382,7 @@ def test_junk_only_clone_target_gets_precise_diagnosis(harness, monkeypatch, win
     harness["gh"] = [_repo("foo")]
     dest = harness["tmp"] / "foo"
     dest.mkdir()
-    (dest / "nul").write_text("83 bytes", encoding="utf-8")
+    _write_reserved(dest / "nul", "83 bytes")
     monkeypatch.setattr(ga.git_ops, "origin_url", lambda path: "")
     blocked: set[Path] = set()
     ga.run(_ac(harness["tmp"]), [harness["tmp"]], push=False,
@@ -403,10 +445,10 @@ def test_delete_command_escapes_variables_and_backticks():
 def test_scan_never_follows_directory_symlinks(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "nul").write_text("x", encoding="utf-8")
+    _write_reserved(outside / "nul", "x")
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "nul").write_text("x", encoding="utf-8")
+    _write_reserved(proj / "nul", "x")
     (proj / "link").symlink_to(outside, target_is_directory=True)
     assert reserved_names.find_reserved(proj) == [proj / "nul"]
     assert reserved_names.only_reserved(proj) is False  # the link is real content
@@ -417,7 +459,7 @@ def test_link_named_nul_is_never_reported(tmp_path):
     outside.mkdir()
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "nul").symlink_to(outside, target_is_directory=True)
+    _symlink_reserved_dir(proj / "nul", outside)
     assert reserved_names.find_reserved(proj) == []
     assert reserved_names.only_reserved(proj) is False
 
@@ -425,7 +467,7 @@ def test_link_named_nul_is_never_reported(tmp_path):
 def test_scan_root_that_is_a_link_is_not_scanned(tmp_path):
     real = tmp_path / "real"
     real.mkdir()
-    (real / "nul").write_text("x", encoding="utf-8")
+    _write_reserved(real / "nul", "x")
     link = tmp_path / "link"
     link.symlink_to(real, target_is_directory=True)
     assert reserved_names.find_reserved(link) == []
@@ -436,18 +478,27 @@ def test_scan_root_that_is_a_link_is_not_scanned(tmp_path):
 def test_junction_reparse_attribute_is_not_descended(tmp_path, monkeypatch):
     import stat as stat_mod
     proj = tmp_path / "proj"
-    junction = proj / "junction"
-    junction.mkdir(parents=True)
-    (junction / "nul").write_text("outside the project", encoding="utf-8")
-    (proj / "nul").write_text("x", encoding="utf-8")
-    junction_ino = junction.lstat().st_ino
-    monkeypatch.setattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400, raising=False)
-    real_check = reserved_names._is_link_or_reparse
+    proj.mkdir(parents=True)
+    _write_reserved(proj / "nul", "x")
+    if os.name == "nt":
+        import _winapi
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        _write_reserved(outside / "nul", "outside the project")
+        junction = proj / "junction"
+        _winapi.CreateJunction(str(outside), str(junction))
+    else:
+        junction = proj / "junction"
+        junction.mkdir(parents=True)
+        _write_reserved(junction / "nul", "outside the project")
+        junction_ino = junction.lstat().st_ino
+        monkeypatch.setattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400, raising=False)
+        real_check = reserved_names._is_link_or_reparse
 
-    def fake_check(st):
-        # Emulate Windows: a junction lstat()s as S_IFDIR plus the reparse attribute.
-        return st.st_ino == junction_ino or real_check(st)
-    monkeypatch.setattr(reserved_names, "_is_link_or_reparse", fake_check)
+        def fake_check(st):
+            # Emulate Windows: a junction lstat()s as S_IFDIR plus the reparse attribute.
+            return st.st_ino == junction_ino or real_check(st)
+        monkeypatch.setattr(reserved_names, "_is_link_or_reparse", fake_check)
     assert reserved_names.find_reserved(proj) == [proj / "nul"]
     assert reserved_names.only_reserved(proj) is False
 

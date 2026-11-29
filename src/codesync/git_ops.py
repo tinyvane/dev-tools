@@ -1145,6 +1145,39 @@ def _is_dirty(repo: Path) -> bool:
     return r.returncode == 0 and bool(r.stdout.strip())
 
 
+MAX_COMMIT_BLOB_BYTES = 95 * 1024 * 1024
+
+
+def _find_oversize_files(repo: Path, *, skip_rel_dirs: set[str] | None = None) -> list[tuple[str, int]]:
+    """Scan working tree for regular files > 95 MiB without spawning git."""
+    skip_dirs = skip_rel_dirs or set()
+    oversize: list[tuple[str, int]] = []
+    pending: list[tuple[Path, str]] = [(repo, "")]
+    while pending:
+        current, rel_prefix = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name == ".git":
+                        continue
+                    rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                    if rel in skip_dirs:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if reserved_names._is_link_or_reparse(st):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        pending.append((current / entry.name, rel))
+                    elif stat.S_ISREG(st.st_mode) and st.st_size > MAX_COMMIT_BLOB_BYTES:
+                        oversize.append((rel, st.st_size))
+        except OSError:
+            continue
+    return sorted(oversize)
+
+
 def auto_commit_dirty(repos: list[Path], skip_names: set[str], *, max_workers: int = 8,
                       exclude_map: dict[Path, set[str]] | None = None) -> list[str]:
     """`git add -A` + commit every dirty repo (clean repos and skip_names skipped).
@@ -1181,10 +1214,32 @@ def auto_commit_dirty(repos: list[Path], skip_names: set[str], *, max_workers: i
     msg = f"chore: auto-commit {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
     committed: list[str] = []
     for repo in dirty:
-        add = proc.run(
-            ["git", "-C", str(repo), "add", "-A"],
-            timeout=proc.T_LOCAL,
-        )
+        excl = exclude_map.get(repo) if exclude_map else None
+        oversize = _find_oversize_files(repo, skip_rel_dirs=excl)
+        oversize_rels = [rel for rel, _ in oversize]
+        if oversize:
+            for rel, size in oversize:
+                mb = size / (1024 * 1024)
+                output.warn(
+                    f"  ⚠ {repo.name}: 跳过超大文件 {rel} ({mb:.1f} MiB > 95 MiB)"
+                )
+            followups.add(
+                f"{repo.name} 存在超过 95 MiB 的文件，已自动跳过提交",
+                "GitHub 拒绝单文件 > 100 MiB 的普通 Git 推送；建议加入 .gitignore 或迁移至 Git LFS。",
+                [f"# 跳过文件: {', '.join(oversize_rels)}"],
+                "oversize-file",
+                identity=f"oversize:{repo}",
+            )
+            add = proc.run(
+                ["git", "-C", str(repo), "add", "-A", "--", ".",
+                 *(f":(exclude,literal){rel}" for rel in oversize_rels)],
+                timeout=proc.T_LOCAL,
+            )
+        else:
+            add = proc.run(
+                ["git", "-C", str(repo), "add", "-A"],
+                timeout=proc.T_LOCAL,
+            )
         if add.returncode != 0 and reserved_names.applies():
             status = proc.run(
                 ["git", "-C", str(repo), "status", "--porcelain=v1", "-z",
@@ -1208,9 +1263,10 @@ def auto_commit_dirty(repos: list[Path], skip_names: set[str], *, max_workers: i
                     repo, [repo.joinpath(*rel.split("/")) for rel in reserved],
                     "跳过未跟踪的 Windows 保留名文件",
                 )
+                combined_excludes = sorted(set(reserved) | set(oversize_rels))
                 add = proc.run(
                     ["git", "-C", str(repo), "add", "-A", "--", ".",
-                     *(f":(exclude,literal){rel}" for rel in reserved)],
+                     *(f":(exclude,literal){rel}" for rel in combined_excludes)],
                     timeout=proc.T_LOCAL,
                 )
         if add.returncode != 0:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -21,6 +22,34 @@ def config_file() -> Path:
 
 def known_repos_file() -> Path:
     return config_dir() / "known-repos.json"
+
+
+def wip_state_file() -> Path:
+    """Per-repo Shadow WIP sync ledger (published/applied snapshot fingerprints)."""
+    return config_dir() / "wip-state.json"
+
+
+def daemon_state_file() -> Path:
+    """Background daemon status, remote pushedAt cache, and activity timestamps."""
+    return config_dir() / "daemon-state.json"
+
+
+def daemon_lock_file() -> Path:
+    return config_dir() / "daemon.lock"
+
+
+def daemon_log_file() -> Path:
+    return config_dir() / "daemon.log"
+
+
+def root_files_state_file() -> Path:
+    """Sync ledger for loose files placed directly inside code_roots."""
+    return config_dir() / "root-files-state.json"
+
+
+def root_files_workspace_dir(owner: str) -> Path:
+    safe_owner = re.sub(r"[^A-Za-z0-9._-]+", "_", owner.strip()) or "default"
+    return config_dir() / "root-files" / safe_owner
 
 
 def update_log_file() -> Path:

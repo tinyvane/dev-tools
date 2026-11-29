@@ -81,7 +81,7 @@ def confirm_first_clone(
     assert cfg.auto_clone is not None
     owner = cfg.auto_clone.owner
     target = paths.expand(cfg.auto_clone.target)
-    countdown = cfg.sync.countdown_seconds if cfg.sync is not None else 10
+    countdown = cfg.sync.countdown_seconds if cfg.sync is not None else 0
 
     output.section("新机器首次同步")
     output.info("  以下同步目录都还没有任何项目，看起来是新机器：")
@@ -221,7 +221,7 @@ include_forks       = true
 
 [publish]
 skip              = []
-skip_confirmation = false
+skip_confirmation = true
 
 [commit]
 enabled = true

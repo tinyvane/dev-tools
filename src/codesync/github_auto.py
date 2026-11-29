@@ -12,11 +12,13 @@ from codesync import (
     auth,
     followups,
     git_ops,
+    ignore_rules,
     journal,
     output,
     paths,
     proc,
     reserved_names,
+    root_files,
     state as state_mod,
     trash as trash_mod,
 )
@@ -261,7 +263,7 @@ _GH_REPO_LIST_LIMIT = "4000"
 def _gh_repo_list(owner: str) -> list[dict]:
     r = proc.run(
         ["gh", "repo", "list", owner, "--limit", _GH_REPO_LIST_LIMIT,
-         "--json", "id,name,isFork,isArchived,sshUrl,owner"],
+         "--json", "id,name,isFork,isArchived,sshUrl,owner,pushedAt"],
         timeout=proc.T_NET_LONG,
     )
     if r.returncode != 0 or not r.stdout.strip():
@@ -572,7 +574,9 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
         auto_migrate: bool = True, claude_projects: Path | None = None,
         local_workers: int = 1,
         blocked_publish_paths: set[Path] | None = None,
-        rebaseline: bool = False, interactive: bool = False) -> list[tuple[str, str]]:
+        rebaseline: bool = False, interactive: bool = False,
+        allow_archive: bool = True,
+        remote_inventory_out: dict | None = None) -> list[tuple[str, str]]:
     """Returns the list of (old, new) renames auto-migrated from other machines
     (empty unless another machine renamed a repo and `auto_migrate` is on)."""
     output.section("GitHub repo 自动同步")
@@ -588,10 +592,28 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
     except ValueError as exc:
         raise SystemExit(f"{exc}；状态不可信，停止所有 GitHub/垃圾箱操作") from exc
 
-    parsed = _gh_repo_list(ac.owner)
-    parsed = [r for r in parsed if not (
+    raw_parsed = _gh_repo_list(ac.owner)
+    internal_repos = {
+        journal.JOURNAL_REPO.casefold(),
+        root_files.ROOT_FILES_REPO.casefold(),
+    }
+    if remote_inventory_out is not None:
+        for item in raw_parsed:
+            if (
+                str(item.get("owner", {}).get("login", "")).casefold() == ac.owner.casefold()
+                and str(item.get("name", "")).casefold() == root_files.ROOT_FILES_REPO.casefold()
+                and not item.get("isArchived")
+            ):
+                remote_inventory_out["root_files_ssh_url"] = str(item.get("sshUrl") or "")
+        remote_inventory_out["pushed_at"] = {
+            str(item.get("name") or ""): str(item.get("pushedAt") or "")
+            for item in raw_parsed
+            if item.get("name") and not item.get("isArchived")
+        }
+
+    parsed = [r for r in raw_parsed if not (
         str(r.get("owner", {}).get("login", "")).casefold() == ac.owner.casefold()
-        and str(r.get("name", "")).casefold() == journal.JOURNAL_REPO.casefold()
+        and str(r.get("name", "")).casefold() in internal_repos
     )]
     if not parsed:
         return []
@@ -601,12 +623,22 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
             code_roots, ac.owner, max_workers=local_workers,
         )
         return {n: p for n, p in owned.items()
-                if n.casefold() != journal.JOURNAL_REPO.casefold()}, scan_degraded
+                if n.casefold() not in internal_repos}, scan_degraded
 
     all_owned = [r for r in parsed
                  if str(r.get("owner", {}).get("login", "")).casefold() == ac.owner.casefold()]
     all_owned_by_name = {str(r.get("name", "")).casefold(): r for r in all_owned}
-    skip = set(ac.skip)
+    literal_skip, root_ignore_matchers = ignore_rules.combined_ignored_names(code_roots, ac.skip)
+
+    def _is_skipped(repo_name: str) -> bool:
+        if any(s.casefold() == repo_name.casefold() for s in literal_skip):
+            return True
+        return any(m.matches(repo_name) for m in root_ignore_matchers)
+
+    skip = {
+        n for n in ({str(r.get("name", "")) for r in all_owned} | set(literal_skip))
+        if n and _is_skipped(n)
+    }
     signal_owned = [r for r in all_owned if ac.include_forks or not r.get("isFork")]
     restored_from_trash = _apply_remote_restore_signals(signal_owned, sync_state, skip)
     if restored_from_trash:
@@ -692,10 +724,20 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
             local_owned, scan_degraded = scan_local()
             degraded = degraded or scan_degraded
             warn_degraded()
+        if push and not degraded:
+            explorer_renames = rename_mod.detect_explorer_renames(
+                local_owned, active, all_owned_by_name, sync_state, ac.owner,
+                claude_projects=claude_projects,
+            )
+            if explorer_renames:
+                migrations.extend(explorer_renames)
+                local_owned, scan_degraded = scan_local()
+                degraded = degraded or scan_degraded
+                warn_degraded()
 
     local_managed = {n: p for n, p in local_owned.items()
-                     if n not in fork_set and n not in skip}
-    active_managed = {n: url for n, url in active.items() if n not in skip}
+                     if n not in fork_set and not _is_skipped(n)}
+    active_managed = {n: url for n, url in active.items() if not _is_skipped(n)}
 
     known = list(sync_state.get("Known") or [])
     tombstones = dict(sync_state.get("Tombstones") or {})
@@ -757,6 +799,32 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
             if previous and Path(str(previous.get("path", ""))).exists():
                 return False
             return not any((root / name).exists() for root in code_roots)
+
+        def _same_known_repo_id(name: str) -> bool:
+            """Return False when `Repositories` proves `name` belonged to an OLD ID
+            and a brand-new repository has since reused `name` on GitHub."""
+            rem_id = _remote_id(name)
+            if not rem_id:
+                return True
+            recorded_ids = [
+                rid for rid, rec in sync_state.get("Repositories", {}).items()
+                if isinstance(rec, dict)
+                and str(rec.get("owner", "")).casefold() == ac.owner.casefold()
+                and str(rec.get("name", "")).casefold() == name.casefold()
+            ]
+            if not recorded_ids:
+                return True
+            return rem_id in recorded_ids
+
+        # Drop stale Known names superseded by a brand-new repo reusing the name,
+        # so the new repo enters `to_clone` instead of `missing_for_archive`.
+        reused_names = {
+            n for n in known_set
+            if n.lower() in active_fold and n.lower() not in local_fold and not _same_known_repo_id(n)
+        }
+        if reused_names:
+            known_set -= reused_names
+            known_fold = {n.lower() for n in known_set}
 
         while True:
             if rebaseline:
@@ -820,7 +888,9 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
                                        and n.lower() not in local_fold
                                        and _remote_id(n) not in tomb_ids
                                        and truly_missing(n)]
-            if push and not degraded:
+                if remote_inventory_out is not None and missing_for_archive:
+                    remote_inventory_out["missing_for_archive"] = list(missing_for_archive)
+            if push and allow_archive and not degraded:
                 to_archive = list(missing_for_archive)
                 # Symmetric to the GitHub-shrink guard above, but for the LOCAL side.
                 # to_archive fires when a known+active repo is missing locally — the
@@ -1155,7 +1225,7 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
     degraded = degraded or final_scan_degraded
     warn_degraded()
     final_local_managed = [n for n in final_local
-                           if n not in fork_set and n not in skip]
+                           if n not in fork_set and not _is_skipped(n)]
     # A deferred local deletion stays known, otherwise a --no-push run or one
     # transient archive failure would erase the intent and re-clone it next time.
     if degraded:
@@ -1169,11 +1239,15 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
         remote = all_owned_by_name.get(local_name.casefold())
         if remote and remote.get("id"):
             repo_id = str(remote["id"])
-            final_records[repo_id] = {
+            prev_rec = sync_state.get("Repositories", {}).get(repo_id) or {}
+            rec_entry: dict = {
                 "name": local_name,
                 "path": str(local_path.resolve()),
                 "owner": ac.owner,
             }
+            if prev_rec.get("local_only_rename") and local_path.name.casefold() != local_name.casefold():
+                rec_entry["local_only_rename"] = True
+            final_records[repo_id] = rec_entry
     pending: dict[str, dict] = {}
     for name in deferred_archive:
         remote = all_owned_by_name.get(name.casefold())

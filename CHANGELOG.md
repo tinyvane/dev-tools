@@ -4,6 +4,40 @@
 
 ## [Unreleased]
 
+## [2.40.0] - 2026-11-30
+
+### Added
+
+- **Shadow WIP 零感影子同步（默认 `commit.mode = "shadow"`）**：无论后台自动同步还是手动运行
+  `codesync sync` / `pull` / `push`，未提交工作区草稿（含已暂存、未暂存、未跟踪文件与项目内空子目录）
+  均打包至远端隐藏引用 `refs/codesync/wip/<branch_key>`，不再向正式分支制造 `chore: auto-commit`，
+  跨机完整还原 `git status` 编辑现场。需要旧版自动正式提交时可用 `--commit` 或 `[commit] mode = "commit"`。
+- **跨机草稿消融与防冲突机制**：本机通过 `~/.config/codesync/wip-state.json` 记录已同步草稿指纹；
+  另一台电脑继续改写草稿或完成正式 `git commit` 后，原电脑下次同步会自动把旧草稿留存至
+  `refs/codesync/local-backup/<ts>` 并平滑推进，不触发假冲突。主动 `git restore` 放弃草稿会自动清理远端
+  WIP 引用；真正的双机离线冲突保留本地文件并将本机草稿推至 `refs/codesync/wip-conflict/*`。
+- **Dropbox 风格全目录语义**：
+  - 顶层空目录自动建库同步（`git commit --allow-empty`，不向用户目录注入 `.gitignore` 或 `.gitkeep`）；
+  - 新建非空目录在 `shadow` 模式下同样零文件污染建库，目录内未提交文件直接进入 Shadow WIP；
+  - 根目录散落单文件（含 `.codesyncignore`）通过隔离工作区镜像至私有 `<owner>/codesync-root-files`，
+    远端删除本地文件时移入 `.codesync-trash/root-files/`，双机冲突自动保留双份；
+  - 支持在 `<code_root>/.codesyncignore` 声明忽略规则；
+  - 支持在资源管理器 / Finder 直接重命名已纳管项目目录后自动联动修改 GitHub 仓库名与 `origin`。
+- **跨平台零依赖后台守护进程（`codesync daemon`）**：新增 `install` / `uninstall` / `status` /
+  `run [--once]` / `flush` 子命令，支持本地停笔防抖静默上传、**锁屏（如 Windows `Win+L`）跳过防抖即时快推**、
+  解锁 / 系统休眠唤醒即时拉取追平、GitHub 远端增量轮询，以及冲突 / 超大文件（`>95 MiB`）桌面通知；
+  守护模式下默认不自动归档远端仓库（防无人值守误删）。
+
+### Changed
+
+- **手动同步零等待立即启动**：`[sync].countdown_seconds` 默认由 `10` 调整为 `0`（仍打印安全说明，不再默认倒计时等待 10 秒），
+  `[publish].skip_confirmation` 默认调整为 `true`，使手动 `codesync sync` 立即触发执行。
+
+### Fixed
+
+- 修复 Windows 10 上 `reserved_names` 扫描名为 `nul`/`con` 等保留设备名的符号链接时误判为普通保留文件的问题。
+- 修复 `codesync rename` 后未即时刷新 `known-repos.json`，以及同名新建仓库复用旧名时可能误入归档候选的问题。
+
 ## [2.39.0] - 2026-11-04
 
 ### Added

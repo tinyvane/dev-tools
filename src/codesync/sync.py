@@ -120,11 +120,13 @@ def run_sync(status_only: bool = False, net_workers: int | None = None,
              no_pull: bool = False, no_clone: bool = False,
              _command: str = "sync",
              *, rebaseline: bool = False, interactive: bool = False,
+             force_commit: bool = False, daemon_mode: bool = False,
              ) -> int:
     """Run sync and always close any SSH master created during the run."""
     followups.clear()
     mux_state: list[git_transport.SshMultiplexState] = []
-    try:
+
+    def _invoke() -> int:
         return _run_sync(
             status_only=status_only,
             net_workers=net_workers,
@@ -139,7 +141,17 @@ def run_sync(status_only: bool = False, net_workers: int | None = None,
             _mux_state=mux_state,
             rebaseline=rebaseline,
             interactive=interactive,
+            force_commit=force_commit,
+            daemon_mode=daemon_mode,
         )
+
+    try:
+        if not status_only and not daemon_mode:
+            from codesync.daemon import daemon_sync_mutex, is_daemon_running
+            if is_daemon_running()[0]:
+                with daemon_sync_mutex(timeout_sec=300.0):
+                    return _invoke()
+        return _invoke()
     finally:
         try:
             if mux_state:
@@ -151,44 +163,26 @@ def run_sync(status_only: bool = False, net_workers: int | None = None,
 
 
 def run_pull(net_workers: int | None = None, local_workers: int | None = None,
-             problems_only: bool = False, no_commit: bool = False) -> int:
-    """`codesync pull` — bring every local repo up to date, and nothing else.
-
-    Deliberately a preset over run_sync rather than a second pipeline: repo
-    discovery, nested/embedded handling, the damaged-repo report, the safety
-    countdown and the SSH master lifecycle are all subtle and must not be
-    reimplemented twice.
-
-    Auto-commit still runs. sync's whole ordering rationale is commit -> rebase
-    pull -> push precisely so user work enters git BEFORE history changes; a
-    pull that rebases over an uncommitted tree is what --autostash is papering
-    over. --no-commit opts out. Publishing orphans and cloning new GitHub repos
-    are sync's job, not this command's — "拉取最新代码" is about repos you
-    already have.
-    """
+             problems_only: bool = False, no_commit: bool = False,
+             force_commit: bool = False) -> int:
+    """`codesync pull` — bring every local repo up to date, and nothing else."""
     return run_sync(
         net_workers=net_workers, local_workers=local_workers,
         problems_only=problems_only, no_commit=no_commit,
         no_push=True, no_publish=True, no_clone=True,
-        _command="pull",
+        _command="pull", force_commit=force_commit,
     )
 
 
 def run_push(net_workers: int | None = None, local_workers: int | None = None,
-             problems_only: bool = False, no_commit: bool = False) -> int:
-    """`codesync push` — commit and upload local work, without pulling.
-
-    Auto-commit stays on: without it a dirty repo has nothing to push and the
-    command would silently do nothing. No pull means a repo that has diverged
-    from its remote will be REJECTED by git rather than reconciled — that is
-    intentional. `codesync sync` is the command that reconciles; this one never
-    force-pushes and never introduces a second merge strategy.
-    """
+             problems_only: bool = False, no_commit: bool = False,
+             force_commit: bool = False) -> int:
+    """`codesync push` — upload local work (via Shadow WIP or formal commit) without pulling."""
     return run_sync(
         net_workers=net_workers, local_workers=local_workers,
         problems_only=problems_only, no_commit=no_commit,
         no_pull=True, no_publish=True, no_clone=True,
-        _command="push",
+        _command="push", force_commit=force_commit,
     )
 
 
@@ -200,6 +194,7 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
               _command: str = "sync",
               _mux_state: list[git_transport.SshMultiplexState] | None = None,
               *, rebaseline: bool = False, interactive: bool = False,
+              force_commit: bool = False, daemon_mode: bool = False,
               ) -> int:
     """The one-command sync (v2.3.0+).
 
@@ -260,13 +255,14 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
 
     # Put the confirmation before auto-clone/publish as well as pull/push: once
     # the countdown begins, Ctrl+C still guarantees no sync mutation occurred.
-    if not status_only and not _safety_countdown(
+    countdown_sec = 0 if daemon_mode else sync_cfg.countdown_seconds
+    if not status_only and not daemon_mode and not _safety_countdown(
         resolved_net_workers,
         resolved_local_workers,
         mux.enabled,
         mux.reason,
         transport.known_hosts,
-        seconds=sync_cfg.countdown_seconds,
+        seconds=countdown_sec,
     ):
         return 130
 
@@ -276,42 +272,54 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
     if not status_only and mux.enabled and _has_network_work(cfg):
         git_transport.prewarm_github_master(mux, timeout=proc.T_NET)
 
-    # 2. GitHub auto-clone (only if configured; gh auth happens inside).
-    #    push mode here controls whether locally-deleted repos get archived on GitHub.
-    #    SKIPPED in --status mode: status is strictly read-only (no gh calls, no
-    #    clone, no archive). auto_clone clones/archives, which is a write.
-    #    no_clone additionally skips it for the standalone pull/push commands:
-    #    github_auto is what clones new repos AND what archives locally-deleted
-    #    ones, and neither belongs in "just move commits for what I already
-    #    have". Keeping it out also means those commands can never trip the
-    #    archive path.
     migrations: list[tuple[str, str]] = []
     blocked_publish_paths: set[Path] = set()
+    remote_inventory: dict = {}
     if cfg.auto_clone and not status_only and not no_clone:
         from codesync import github_auto, rename as rename_mod
         auto_migrate = (cfg.rename is None) or cfg.rename.auto_migrate
         claude_projects = rename_mod._resolve_claude_projects(cfg.rename)
+        ga_kwargs: dict = {
+            "push": do_push,
+            "auto_migrate": auto_migrate,
+            "claude_projects": claude_projects,
+            "local_workers": resolved_local_workers,
+            "blocked_publish_paths": blocked_publish_paths,
+            "rebaseline": rebaseline,
+            "interactive": interactive,
+        }
+        if daemon_mode:
+            allow_arch = bool(cfg.daemon.archive_on_delete) if cfg.daemon else False
+            ga_kwargs["allow_archive"] = allow_arch
+            ga_kwargs["remote_inventory_out"] = remote_inventory
+        else:
+            import inspect
+            sig = inspect.signature(github_auto.run)
+            if "remote_inventory_out" in sig.parameters:
+                ga_kwargs["remote_inventory_out"] = remote_inventory
         migrations = github_auto.run(
-            cfg.auto_clone, cfg.code_roots_expanded,
-            push=do_push, auto_migrate=auto_migrate,
-            claude_projects=claude_projects,
-            local_workers=resolved_local_workers,
-            blocked_publish_paths=blocked_publish_paths,
-            rebaseline=rebaseline,
-            interactive=interactive,
+            cfg.auto_clone, cfg.code_roots_expanded, **ga_kwargs,
         )
     elif cfg.auto_clone is None and not status_only and not no_clone:
-        # Silent feature-absence reads as success: a config without [auto_clone]
-        # (e.g. generated by V1 migrate-config) syncs fine but never clones repos
-        # created on other machines — and nothing ever said so. One dim line, not
-        # a warn, so deliberate gh-free workflows aren't nagged. (v2.14.0)
         output.detail("（未配置 [auto_clone]，其他机器新建的 repo 不会自动克隆到本机 —— `codesync init` 可补）")
 
-    # 2b. Publish local orphans (dirs with no .git, or .git without origin).
-    #     Skipped in status-only mode (read-only) and when --no-publish given.
+    # 2b. Publish local orphans (dirs with no .git, or .git without origin, incl. empty dirs).
     if not status_only and not no_publish:
         from codesync import publish
-        publish.publish_orphans(cfg, exclude_paths=blocked_publish_paths)
+        if daemon_mode:
+            publish.publish_orphans(cfg, exclude_paths=blocked_publish_paths, quiet_confirm=True)
+        else:
+            publish.publish_orphans(cfg, exclude_paths=blocked_publish_paths)
+
+    # 2c. Sync root-level loose files (Dropbox parity for files directly in code_root).
+    if not status_only and not no_clone and cfg.auto_clone is not None:
+        from codesync import root_files
+        root_files.sync_root_loose_files(
+            cfg,
+            do_pull=not no_pull,
+            do_push=do_push,
+            remote_ssh_url=remote_inventory.get("root_files_ssh_url"),
+        )
 
     # 3. discover repos (AFTER publish, so freshly-published repos are included)
     toplevel = git_ops.find_repos(cfg.code_roots_expanded)
@@ -407,77 +415,116 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
         )
         return 0
 
-    # 5. auto-commit dirty repos (default on; --no-commit / [commit].enabled=false to skip).
-    #    Record user work before any history operation; the following rebase
-    #    replays these local commits on the remote tip before ordinary push.
+    # 5. Uncommitted draft & branch synchronization.
+    #    v2.40.0+: Default is Shadow WIP (`mode = "shadow"`): drafts sync via
+    #    `refs/codesync/wip/*` without advancing `HEAD` or polluting branch logs.
+    #    `--commit` or `[commit].mode = "commit"` uses legacy `chore: auto-commit`.
     commit_enabled = (cfg.commit is None) or cfg.commit.enabled
     skip_names = set(cfg.commit.skip) if cfg.commit else {"dev-tools"}
     auto_commit_enabled = not no_commit and commit_enabled
-    if auto_commit_enabled:
-        output.section("自动提交本地改动")
-        # Commit top-level + my embedded repos (not third-party pull-only ones);
-        # exclude_map keeps nested gitlinks out of the outer repos' commits.
-        committed = git_ops.auto_commit_dirty(
-            push_repos,
-            skip_names,
-            max_workers=resolved_local_workers,
+    configured_mode = cfg.commit.mode if cfg.commit else "shadow"
+    use_shadow_wip = auto_commit_enabled and not force_commit and configured_mode == "shadow"
+
+    pull_summary = None
+    push_summary = None
+    failed_pull_repos: set[Path] = set()
+    failed_push_repos: set[Path] = set()
+    wip_synced_repos: set[Path] = set()
+
+    if use_shadow_wip:
+        from codesync import shadow_wip
+        output.section(f"并发影子同步与分支对齐 (workers={resolved_net_workers})")
+        outcomes = shadow_wip.parallel_shadow_sync(
+            pull_repos,
+            set(push_repos),
+            max_workers=resolved_net_workers,
+            skip_names=skip_names,
+            do_pull=not no_pull,
+            do_push=do_push,
+            rebase=pull_cfg.rebase,
             exclude_map=exclude_map,
         )
-        if committed:
-            output.detail(f"已 commit {len(committed)} 个 repo（将随 push 上传）")
+        for out_item in outcomes:
+            if not out_item.ok:
+                if not no_pull:
+                    failed_pull_repos.add(out_item.repo)
+                elif do_push:
+                    failed_push_repos.add(out_item.repo)
 
-    # 5b. parallel pull (top-level + all embedded, third-party included)
-    pull_summary = None
-    if not no_pull:
-        output.section(f"并发 pull (workers={resolved_net_workers})")
-        pull_summary = git_ops.parallel_op(
-            pull_repos,
-            "pull",
-            max_workers=resolved_net_workers,
-            rebase=pull_cfg.rebase,
-        )
-        git_ops.print_summary(pull_summary)
-    else:
-        output.detail("(跳过 pull)")
-
-    # 5c. proper submodules: check out recorded commits after the parent's pull.
-    #     Skipped when we did not pull — there is no new parent commit whose
-    #     recorded submodule SHAs would need checking out, and doing it anyway
-    #     would move submodule worktrees during a push-only run.
-    failed_pull_repos = {
-        result.repo for result in pull_summary.failed
-    } if pull_summary is not None else set()
-    eligible_submodule_parents = [
-        repo for repo in submodule_parents if repo not in failed_pull_repos
-    ]
-    if submodule_parents and failed_pull_repos:
-        skipped = len(submodule_parents) - len(eligible_submodule_parents)
-        if skipped:
-            output.warn(f"因父仓库 pull 失败，已跳过 {skipped} 个 submodule update")
-    if eligible_submodule_parents and not no_pull:
-        git_ops.update_submodules(
-            eligible_submodule_parents, max_workers=resolved_net_workers,
-        )
-
-    # 6. push (default; skip with --no-push). Top-level + my embedded repos.
-    push_summary = None
-    if do_push:
-        eligible_push_repos = [
-            repo for repo in push_repos if repo not in failed_pull_repos
+        eligible_submodule_parents = [
+            repo for repo in submodule_parents if repo not in failed_pull_repos
         ]
-        skipped_after_pull = len(push_repos) - len(eligible_push_repos)
-        if skipped_after_pull:
-            output.warn(
-                f"因 pull 失败，已跳过 {skipped_after_pull} 个 repo 的 push；"
-                "避免在未取得远端最新状态时继续推送"
+        if submodule_parents and failed_pull_repos:
+            skipped = len(submodule_parents) - len(eligible_submodule_parents)
+            if skipped:
+                output.warn(f"因父仓库同步失败，已跳过 {skipped} 个 submodule update")
+        if eligible_submodule_parents and not no_pull:
+            git_ops.update_submodules(
+                eligible_submodule_parents, max_workers=resolved_net_workers,
             )
-        output.section(f"并发 push (workers={resolved_net_workers})")
-        push_summary = git_ops.parallel_op(
-            eligible_push_repos, "push", max_workers=resolved_net_workers,
-        )
-        git_ops.print_summary(push_summary)
+
+        wip_state_snap = shadow_wip.load_wip_state()
+        for out_item in outcomes:
+            if out_item.ok and not out_item.conflict and out_item.oversized_count == 0:
+                if shadow_wip.is_repo_wip_synced(out_item.repo, wip_state_snap):
+                    wip_synced_repos.add(out_item.repo)
     else:
-        output.detail("(--no-push：跳过推送)")
+        if auto_commit_enabled:
+            output.section("自动提交本地改动")
+            committed = git_ops.auto_commit_dirty(
+                push_repos,
+                skip_names,
+                max_workers=resolved_local_workers,
+                exclude_map=exclude_map,
+            )
+            if committed:
+                output.detail(f"已 commit {len(committed)} 个 repo（将随 push 上传）")
+
+        if not no_pull:
+            output.section(f"并发 pull (workers={resolved_net_workers})")
+            pull_summary = git_ops.parallel_op(
+                pull_repos,
+                "pull",
+                max_workers=resolved_net_workers,
+                rebase=pull_cfg.rebase,
+            )
+            git_ops.print_summary(pull_summary)
+        else:
+            output.detail("(跳过 pull)")
+
+        failed_pull_repos = {
+            result.repo for result in pull_summary.failed
+        } if pull_summary is not None else set()
+        eligible_submodule_parents = [
+            repo for repo in submodule_parents if repo not in failed_pull_repos
+        ]
+        if submodule_parents and failed_pull_repos:
+            skipped = len(submodule_parents) - len(eligible_submodule_parents)
+            if skipped:
+                output.warn(f"因父仓库 pull 失败，已跳过 {skipped} 个 submodule update")
+        if eligible_submodule_parents and not no_pull:
+            git_ops.update_submodules(
+                eligible_submodule_parents, max_workers=resolved_net_workers,
+            )
+
+        if do_push:
+            eligible_push_repos = [
+                repo for repo in push_repos if repo not in failed_pull_repos
+            ]
+            skipped_after_pull = len(push_repos) - len(eligible_push_repos)
+            if skipped_after_pull:
+                output.warn(
+                    f"因 pull 失败，已跳过 {skipped_after_pull} 个 repo 的 push；"
+                    "避免在未取得远端最新状态时继续推送"
+                )
+            output.section(f"并发 push (workers={resolved_net_workers})")
+            push_summary = git_ops.parallel_op(
+                eligible_push_repos, "push", max_workers=resolved_net_workers,
+            )
+            git_ops.print_summary(push_summary)
+            failed_push_repos = {result.repo for result in push_summary.failed}
+        else:
+            output.detail("(--no-push：跳过推送)")
 
     # 6c. Highlight cross-machine renames picked up this run, so the changed repo
     #     name doesn't slip by unnoticed in the scroll-back.
@@ -497,20 +544,18 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             pushable_repos=frozenset(push_repos),
             commit_skipped_repos=frozenset(
                 repo for repo in push_repos if repo.name in skip_names
-            ),
+            ) if not use_shadow_wip else frozenset(),
             auto_commit_enabled=auto_commit_enabled,
+            shadow_mode=use_shadow_wip,
+            wip_synced_repos=frozenset(wip_synced_repos),
             pull_enabled=not no_pull,
             push_enabled=do_push,
             pull_failed_repos=frozenset(failed_pull_repos),
-            push_failed_repos=frozenset(
-                result.repo for result in push_summary.failed
-            ) if push_summary is not None else frozenset(),
+            push_failed_repos=frozenset(failed_push_repos),
         ),
     )
 
     # Bubble up failure if any repo failed.
-    if pull_summary is not None and pull_summary.failed:
-        return 2
-    if push_summary is not None and push_summary.failed:
+    if failed_pull_repos or failed_push_repos:
         return 2
     return 0

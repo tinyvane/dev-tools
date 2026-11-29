@@ -1,6 +1,6 @@
 # codesync (dev-tools V2) — 开发计划
 
-> **当前状态**：`codesync 2.40.1` 已发布（修复普通权限 Windows 终端 `daemon install` 注册表免管理员自启 + 外挂移动硬盘热插拔自动待机与挂载同步）；`portablecodex` 继续作为同仓库下职责独立的子项目维护。V1 已 frozen 为 `v1.0.0` release。
+> **当前状态**：`codesync 2.40.2` 已发布（修复 Windows `pythonw.exe` 无控制台 `sys.stdout=None` 启动秒退、免管理员注册表自启与外挂移动硬盘热插拔支持）；`portablecodex` 继续作为同仓库下职责独立的子项目维护。V1 已 frozen 为 `v1.0.0` release。
 
 ### v2.40.0（2026-11-30）— Shadow WIP 零感影子同步、Dropbox 全目录语义与跨平台守护进程（已完成）
 

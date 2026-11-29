@@ -28,8 +28,17 @@ def _enable_windows_vt() -> bool:
         return False  # can't enable → emit plain text rather than escape garbage
 
 
+def _stream_isatty(stream: object) -> bool:
+    if stream is None:
+        return False
+    try:
+        return bool(stream.isatty())  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
 _NO_COLOR = (bool(os.environ.get("NO_COLOR"))
-             or not sys.stdout.isatty()
+             or not _stream_isatty(sys.stdout)
              or not _enable_windows_vt())
 
 _COLORS = {
@@ -52,31 +61,41 @@ def _wrap(text: str, color: str) -> str:
     return f"{_COLORS[color]}{text}{_COLORS['reset']}"
 
 
+def _safe_print(text: str = "", *, err_stream: bool = False) -> None:
+    target = sys.stderr if err_stream else sys.stdout
+    if target is None:
+        return
+    try:
+        print(text, file=target, flush=True)
+    except OSError:
+        pass
+
+
 # flush=True everywhere: subprocess child writes directly to stdout/stderr and
 # would otherwise appear *before* our buffered prints.
 def section(msg: str) -> None:
-    print(flush=True)
-    print(_wrap(f"▸ {msg}", "cyan"), flush=True)
+    _safe_print()
+    _safe_print(_wrap(f"▸ {msg}", "cyan"))
 
 
 def info(msg: str) -> None:
-    print(msg, flush=True)
+    _safe_print(msg)
 
 
 def detail(msg: str) -> None:
-    print(_wrap(f"  {msg}", "gray"), flush=True)
+    _safe_print(_wrap(f"  {msg}", "gray"))
 
 
 def good(msg: str) -> None:
-    print(_wrap(f"  {msg}", "green"), flush=True)
+    _safe_print(_wrap(f"  {msg}", "green"))
 
 
 def warn(msg: str) -> None:
-    print(_wrap(f"  ⚠ {msg}", "yellow"), flush=True)
+    _safe_print(_wrap(f"  ⚠ {msg}", "yellow"))
 
 
 def err(msg: str) -> None:
-    print(_wrap(f"  ✗ {msg}", "red"), file=sys.stderr, flush=True)
+    _safe_print(_wrap(f"  ✗ {msg}", "red"), err_stream=True)
 
 
 def hilite(msg: str, color: str = "cyan") -> str:

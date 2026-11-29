@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [2.40.2] - 2026-11-30
+
+### Fixed
+
+- **修复 Windows 无控制台 `pythonw.exe` 后台启动秒退**：在无控制台子进程（`pythonw.exe`）下
+  `sys.stdout` / `sys.stderr` 为 `None`，此前导入 `codesync.output` 时调用 `sys.stdout.isatty()`
+  会抛出 `AttributeError` 导致守护进程静默退出，进而使 `codesync daemon status` 显示“已安装”但“当前进程: 未运行”。
+  现已在 `output.py` 安全兼容 `None` 流、将 `.pyw` 启动器的空标准流自动挂载至 `daemon.log`，并在
+  `daemon install` 拉起后台进程后轮询校验 `daemon.lock` 存活状态。
+
 ## [2.40.1] - 2026-11-30
 
 ### Fixed

@@ -1312,7 +1312,14 @@ def _start_windows_daemon_detached(pythonw: Path, launcher: Path) -> bool:
         timeout=proc.T_LOCAL,
         env=env,
     )
-    return res.returncode == 0
+    if res.returncode != 0:
+        return False
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if is_daemon_running()[0]:
+            return True
+        time.sleep(0.1)
+    return is_daemon_running()[0]
 
 
 def _windows_launcher_path() -> Path:
@@ -1331,8 +1338,17 @@ def _write_windows_pyw(target: Path, subcommand: str) -> Path:
     paths.ensure_config_dir()
     src_root = str(_codesync_src_root())
     path_env = os.environ.get("PATH", "")
+    log_path = str(paths.daemon_log_file())
     script = (
         "import os, sys\n"
+        f"log_path = {log_path!r}\n"
+        "if sys.stdout is None or sys.stderr is None:\n"
+        "    os.makedirs(os.path.dirname(log_path), exist_ok=True)\n"
+        "    _log_fh = open(log_path, 'a', encoding='utf-8', errors='replace', buffering=1)\n"
+        "    if sys.stdout is None:\n"
+        "        sys.stdout = _log_fh\n"
+        "    if sys.stderr is None:\n"
+        "        sys.stderr = _log_fh\n"
         f"src_root = {src_root!r}\n"
         "if src_root not in sys.path:\n"
         "    sys.path.insert(0, src_root)\n"

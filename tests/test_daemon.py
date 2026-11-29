@@ -156,6 +156,9 @@ def test_daemon_install_uninstall_status_across_platforms(
         daemon, "_query_windows_run_autostart",
         lambda: win_reg.get("CodesyncDaemon"),
     )
+    if platform_name == "win32":
+        monkeypatch.setattr(daemon, "_signal_daemon_stop", lambda timeout_sec=5.0: True)
+        monkeypatch.setattr(daemon, "is_daemon_running", lambda lock_path=None: (True, 4321))
 
     def fake_proc_run(cmd, **kwargs):
         calls.append([str(c) for c in cmd])
@@ -313,3 +316,20 @@ def test_unmounted_external_drive_waits_quietly_and_syncs_upon_mount(
     assert eng.step(now_mono=31.0, now_wall=130.0) == 0
     assert full_syncs == ["full"]
     assert daemon.load_daemon_state()["last_result"] == "ok"
+
+
+def test_output_handles_windowless_pythonw_none_streams(monkeypatch):
+    import importlib
+    from codesync import output as out_mod
+
+    monkeypatch.setattr(out_mod.sys, "stdout", None)
+    monkeypatch.setattr(out_mod.sys, "stderr", None)
+    assert out_mod._stream_isatty(None) is False
+    out_mod.section("headless")
+    out_mod.info("ok")
+    out_mod.detail("ok")
+    out_mod.good("ok")
+    out_mod.warn("ok")
+    out_mod.err("ok")
+    # Re-importing output while sys.stdout is None must not raise AttributeError!
+    importlib.reload(out_mod)

@@ -75,11 +75,15 @@ def _child_environment(
     return child
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _terminate_process_tree(child: subprocess.Popen) -> None:
     """Best-effort exact-tree termination for a timed-out child process."""
     if child.poll() is not None:
         return
-    if os.name == "nt":
+    if _is_windows():
         # Popen.kill() only terminates the direct git.exe. Its fetch,
         # remote-https and credential-manager descendants keep inherited pipe
         # handles open, causing subprocess communicate() to hang even after the
@@ -126,14 +130,14 @@ def _timeout_result(argv: list[str], timeout: int) -> subprocess.CompletedProces
 
 
 def _is_windows_headless() -> bool:
-    return os.name == "nt" and (
+    return _is_windows() and (
         os.environ.get("CODESYNC_HEADLESS") == "1"
         or sys.stdout is None
     )
 
 
 def _windows_no_window_flag(*, capture: bool) -> int:
-    if os.name != "nt":
+    if not _is_windows():
         return 0
     if capture or _is_windows_headless():
         return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
@@ -191,7 +195,7 @@ def run(
             )
 
     try:
-        if os.name == "nt":
+        if _is_windows():
             new_group = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
             kwargs["creationflags"] = new_group | no_win_flag
         else:

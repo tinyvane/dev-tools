@@ -160,7 +160,7 @@ def test_codesync_timeout_scale_applies_at_module_load(monkeypatch):
 
 
 def test_windows_subprocesses_use_create_no_window_to_prevent_console_popups(monkeypatch):
-    monkeypatch.setattr(proc.os, "name", "nt")
+    monkeypatch.setattr(proc, "_is_windows", lambda: True)
     monkeypatch.setenv("CODESYNC_HEADLESS", "1")
     seen_run = {}
     seen_popen = {}
@@ -179,3 +179,4 @@ def test_windows_subprocesses_use_create_no_window_to_prevent_console_popups(mon
     assert seen_popen["creationflags"] & 0x08000000
     assert seen_popen["stdout"] == subprocess.DEVNULL
     assert seen_popen["stderr"] == subprocess.DEVNULL
+    assert seen_popen["creationflags"] & 0x00000200

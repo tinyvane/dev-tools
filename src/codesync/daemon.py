@@ -58,6 +58,8 @@ WAKE_JUMP_THRESHOLD_SEC = 45.0
 
 WINDOWS_TASK_NAME = "CodesyncDaemon"
 WINDOWS_LOCK_TASK_NAME = "CodesyncLockFlush"
+WINDOWS_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WINDOWS_RUN_VALUE_NAME = "CodesyncDaemon"
 MACOS_LABEL = "com.tinyvane.codesync"
 LINUX_UNIT_NAME = "codesync.service"
 
@@ -656,6 +658,7 @@ class DaemonEngine:
         self.last_full_sync_mono: float = 0.0
         self.last_step_end_wall: float | None = None
         self.prev_screen_locked: bool | None = None
+        self.roots_unavailable_reason: str | None = None
         self.synced_count: int = 0
         self.started_at: str = _utc_now_iso()
         self.last_local_scan_at: str | None = None
@@ -857,11 +860,21 @@ class DaemonEngine:
 
         root_problems = cfg_mod.code_root_problems(cfg)
         if root_problems:
-            self.last_result = "warning"
-            self.last_detail = f"code_roots 暂不可用: {root_problems[0].reason}"
-            log_daemon(self.last_detail)
+            first = root_problems[0]
+            loc = f"{first.expanded}: {first.reason}" if first.expanded else first.reason
+            reason = f"等待代码目录就绪 ({loc})"
+            if self.roots_unavailable_reason != reason:
+                log_daemon(reason)
+                self.roots_unavailable_reason = reason
+            self.last_result = "waiting"
+            self.last_detail = reason
             self._persist_state()
             return 0
+
+        if self.roots_unavailable_reason is not None:
+            log_daemon("检测到代码目录已挂载就绪，立即执行全量同步对齐")
+            self.roots_unavailable_reason = None
+            force_full = True
 
         daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
         poll_sec = max(1, daemon_cfg.poll_seconds)
@@ -1043,12 +1056,24 @@ def run_daemon(*, once: bool = False) -> int:
             except (OSError, ValueError):
                 pass
 
+    stop_file = _daemon_stop_file()
+    try:
+        stop_file.unlink()
+    except OSError:
+        pass
+
     watcher_ok = session_watcher.start()
     engine = DaemonEngine()
     watcher_note = "，已启用 Win+L 锁屏实时监听" if watcher_ok else ""
     log_daemon(f"codesync daemon 启动 (PID {os.getpid()}){watcher_note}")
     try:
         while not stop_requested:
+            if stop_file.exists():
+                try:
+                    stop_file.unlink()
+                except OSError:
+                    pass
+                break
             locked_now = session_watcher.locked_event.is_set()
             unlocked_now = session_watcher.unlocked_event.is_set()
             if locked_now:
@@ -1065,8 +1090,15 @@ def run_daemon(*, once: bool = False) -> int:
                 sleep_sec = 15
             end_mono = time.monotonic() + sleep_sec
             while not stop_requested and time.monotonic() < end_mono:
+                if stop_file.exists():
+                    try:
+                        stop_file.unlink()
+                    except OSError:
+                        pass
+                    stop_requested = True
+                    break
                 if session_watcher.wakeup_event.wait(
-                    timeout=min(1.0, max(0.05, end_mono - time.monotonic())),
+                    timeout=min(0.5, max(0.05, end_mono - time.monotonic())),
                 ):
                     break
     finally:
@@ -1088,6 +1120,10 @@ def flush_daemon(*, quiet: bool = False) -> int:
             return 1
 
         cfg = cfg_mod.load()
+        if cfg_mod.code_root_problems(cfg):
+            if not quiet:
+                output.detail("代码目录暂未挂载，跳过本次 flush。")
+            return 0
         from codesync.updater import enforce_up_to_date
         if not enforce_up_to_date(cfg.update):
             return 1
@@ -1186,6 +1222,91 @@ def _windows_pythonw() -> Path:
     return exe
 
 
+def _daemon_stop_file() -> Path:
+    return paths.config_dir() / "daemon.stop"
+
+
+def _signal_daemon_stop(timeout_sec: float = 5.0) -> bool:
+    """Request any running daemon to exit cleanly via `daemon.stop`."""
+    running, _ = is_daemon_running()
+    stop_file = _daemon_stop_file()
+    if not running:
+        try:
+            stop_file.unlink()
+        except OSError:
+            pass
+        return True
+    try:
+        paths.ensure_config_dir()
+        stop_file.write_text("stop\n", encoding="utf-8")
+    except OSError:
+        return False
+    deadline = time.monotonic() + max(0.5, timeout_sec)
+    while time.monotonic() < deadline:
+        if not is_daemon_running()[0]:
+            try:
+                stop_file.unlink()
+            except OSError:
+                pass
+            return True
+        time.sleep(0.1)
+    return not is_daemon_running()[0]
+
+
+def _set_windows_run_autostart(command: str) -> None:
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_REG_PATH) as key:
+        winreg.SetValueEx(key, WINDOWS_RUN_VALUE_NAME, 0, winreg.REG_SZ, command)
+
+
+def _remove_windows_run_autostart() -> None:
+    import winreg
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, WINDOWS_RUN_REG_PATH, 0, winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.DeleteValue(key, WINDOWS_RUN_VALUE_NAME)
+    except OSError:
+        pass
+
+
+def _query_windows_run_autostart() -> str | None:
+    import winreg
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, WINDOWS_RUN_REG_PATH, 0, winreg.KEY_READ,
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, WINDOWS_RUN_VALUE_NAME)
+            return str(value) if value else None
+    except OSError:
+        return None
+
+
+def _start_windows_daemon_detached(pythonw: Path, launcher: Path) -> bool:
+    """Spawn `pythonw.exe run_daemon.pyw` invisibly without admin privileges."""
+    _signal_daemon_stop(timeout_sec=5.0)
+    try:
+        _daemon_stop_file().unlink()
+    except OSError:
+        pass
+    ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe") or "powershell.exe"
+    env = {
+        **os.environ,
+        "CS_PYTHONW": str(pythonw),
+        "CS_LAUNCHER_ARG": f'"{launcher}"',
+    }
+    res = proc.run(
+        [
+            ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+            "-Command",
+            "Start-Process -WindowStyle Hidden -FilePath $env:CS_PYTHONW -ArgumentList @($env:CS_LAUNCHER_ARG)",
+        ],
+        timeout=proc.T_LOCAL,
+        env=env,
+    )
+    return res.returncode == 0
+
+
 def _windows_launcher_path() -> Path:
     return paths.config_dir() / "run_daemon.pyw"
 
@@ -1272,19 +1393,17 @@ def install_daemon() -> int:
         flush_launcher = _write_windows_pyw(_windows_flush_launcher_path(), "flush")
         lock_xml = _write_windows_lock_task_xml(pythonw, flush_launcher)
         task_cmd = f'"{pythonw}" "{launcher}"'
-        create = proc.run(
-            [
-                "schtasks", "/Create", "/F",
-                "/SC", "ONLOGON",
-                "/TN", WINDOWS_TASK_NAME,
-                "/TR", task_cmd,
-            ],
-            timeout=proc.T_LOCAL,
-        )
-        if create.returncode != 0:
-            detail = (create.stderr or create.stdout or "").strip()
-            output.err(f"注册 Windows 计划任务失败: {detail}")
+        try:
+            _set_windows_run_autostart(task_cmd)
+        except OSError as exc:
+            output.err(f"写入当前用户自启注册表失败: {exc}")
             return 1
+
+        # Clean up any legacy ONLOGON scheduled task so we never double-launch.
+        proc.run(["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME], timeout=proc.T_LOCAL)
+
+        # Best-effort SessionLock backup task (succeeds when allowed; silently skipped under strict UAC
+        # because the running daemon's built-in WTSRegisterSessionNotification listener already covers Win+L).
         lock_hook = proc.run(
             [
                 "schtasks", "/Create", "/F",
@@ -1294,18 +1413,15 @@ def install_daemon() -> int:
             timeout=proc.T_LOCAL,
         )
         lock_hook_ok = lock_hook.returncode == 0
-        start = proc.run(
-            ["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME],
-            timeout=proc.T_LOCAL,
-        )
-        if start.returncode != 0:
-            detail = (start.stderr or start.stdout or "").strip()
-            output.warn(f"计划任务已注册，但立即启动返回非零: {detail}")
-        output.good(f"已安装并启动 Windows 后台守护任务 ({WINDOWS_TASK_NAME})。")
+
+        started = _start_windows_daemon_detached(pythonw, launcher)
+        if not started:
+            output.warn("已写入开机自启，但立即后台拉起返回非零（下次登录将自动启动）。")
+        output.good(f"已安装并启动 Windows 后台守护进程（当前用户免管理员自启: {WINDOWS_RUN_VALUE_NAME}）。")
         if lock_hook_ok:
-            output.good(f"已启用 Win+L 锁屏自动快推钩子 ({WINDOWS_LOCK_TASK_NAME} + 进程内实时监听)。")
+            output.good(f"已启用 Win+L 锁屏自动快推（进程内实时监听 + {WINDOWS_LOCK_TASK_NAME} 双保险）。")
         else:
-            output.detail("  锁屏自动快推：由守护进程内 Win+L 实时监听提供")
+            output.good("已启用 Win+L 锁屏自动快推（守护进程内实时监听，无需管理员权限）。")
         output.detail(f"  启动器: {launcher}")
         output.detail(f"  日志:   {paths.daemon_log_file()}")
         return 0
@@ -1372,30 +1488,23 @@ def install_daemon() -> int:
 def uninstall_daemon() -> int:
     """Stop and unregister the user-session background daemon."""
     if sys.platform == "win32":
+        _remove_windows_run_autostart()
+        _signal_daemon_stop(timeout_sec=5.0)
         proc.run(["schtasks", "/End", "/TN", WINDOWS_TASK_NAME], timeout=proc.T_LOCAL)
-        delete = proc.run(
-            ["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME],
-            timeout=proc.T_LOCAL,
-        )
+        proc.run(["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME], timeout=proc.T_LOCAL)
         proc.run(["schtasks", "/End", "/TN", WINDOWS_LOCK_TASK_NAME], timeout=proc.T_LOCAL)
-        proc.run(
-            ["schtasks", "/Delete", "/F", "/TN", WINDOWS_LOCK_TASK_NAME],
-            timeout=proc.T_LOCAL,
-        )
+        proc.run(["schtasks", "/Delete", "/F", "/TN", WINDOWS_LOCK_TASK_NAME], timeout=proc.T_LOCAL)
         for extra_file in (
             _windows_launcher_path(),
             _windows_flush_launcher_path(),
             _windows_lock_xml_path(),
+            _daemon_stop_file(),
         ):
             try:
                 extra_file.unlink()
             except OSError:
                 pass
-        if delete.returncode != 0:
-            detail = (delete.stderr or delete.stdout or "").strip()
-            if "cannot find" not in detail.lower() and "找不到" not in detail:
-                output.warn(f"移除计划任务返回提示: {detail}")
-        output.good(f"已卸载 Windows 后台守护与锁屏快推任务 ({WINDOWS_TASK_NAME} / {WINDOWS_LOCK_TASK_NAME})。")
+        output.good(f"已停止并卸载 Windows 后台守护进程 ({WINDOWS_RUN_VALUE_NAME})。")
         return 0
 
     if sys.platform == "darwin":
@@ -1429,20 +1538,25 @@ def status_daemon() -> int:
     reg_detail = ""
     lock_hook_note = ""
     if sys.platform == "win32":
-        res = proc.run(
-            ["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST"],
-            timeout=proc.T_QUICK,
-        )
-        registered = res.returncode == 0
-        reg_detail = WINDOWS_TASK_NAME if registered else "未注册 Windows 计划任务"
+        reg_val = _query_windows_run_autostart()
+        if reg_val:
+            registered = True
+            reg_detail = f"HKCU\\...\\Run\\{WINDOWS_RUN_VALUE_NAME}"
+        else:
+            res = proc.run(
+                ["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST"],
+                timeout=proc.T_QUICK,
+            )
+            registered = res.returncode == 0
+            reg_detail = WINDOWS_TASK_NAME if registered else "未注册当前用户开机自启"
         lock_res = proc.run(
             ["schtasks", "/Query", "/TN", WINDOWS_LOCK_TASK_NAME, "/FO", "LIST"],
             timeout=proc.T_QUICK,
         )
         if lock_res.returncode == 0:
-            lock_hook_note = output.hilite(f"已安装（{WINDOWS_LOCK_TASK_NAME} + 进程内实时监听）", "green")
+            lock_hook_note = output.hilite(f"已启用（进程内实时监听 + {WINDOWS_LOCK_TASK_NAME}）", "green")
         else:
-            lock_hook_note = output.hilite("进程内实时监听（运行中生效）", "cyan")
+            lock_hook_note = output.hilite("已内置（进程内 Win+L 实时监听）", "green") if registered else output.hilite("随守护启用", "gray")
     elif sys.platform == "darwin":
         plist_path = _macos_plist_path()
         registered = plist_path.exists()

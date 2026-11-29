@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [2.40.1] - 2026-11-30
+
+### Fixed
+
+- **Windows `daemon install` 免管理员权限注册自启**：改用当前用户注册表
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodesyncDaemon` + `Start-Process -WindowStyle Hidden`
+  拉起 `pythonw.exe`，彻底消除普通权限 PowerShell 下 `schtasks /SC ONLOGON` 报
+  `ERROR: Access is denied.` 的问题；`Win+L` 锁屏即时快推由常驻进程内 `WTSRegisterSessionNotification`
+  免权限实时响应（计划任务锁屏钩子仅作为可选增强，无权限不报错）。
+- **外挂移动硬盘（如 `H:\SyncRepos`）热插拔支持**：`daemon install`、`daemon run` 与 `daemon flush`
+  在已配置代码目录尚未挂载时不再启动失败退出；后台守护以 `waiting` 状态静默待机（仅状态变化时记录一行日志），
+  检测到移动硬盘插入挂载后自动执行全量同步对齐。
+
 ## [2.40.0] - 2026-11-30
 
 ### Added

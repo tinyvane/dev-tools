@@ -142,24 +142,42 @@ def test_daemon_install_uninstall_status_across_platforms(
     monkeypatch.setattr(daemon.sys, "platform", platform_name)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
     calls: list[list[str]] = []
+    win_reg: dict[str, str] = {}
+
+    monkeypatch.setattr(
+        daemon, "_set_windows_run_autostart",
+        lambda cmd: win_reg.__setitem__("CodesyncDaemon", cmd),
+    )
+    monkeypatch.setattr(
+        daemon, "_remove_windows_run_autostart",
+        lambda: win_reg.pop("CodesyncDaemon", None),
+    )
+    monkeypatch.setattr(
+        daemon, "_query_windows_run_autostart",
+        lambda: win_reg.get("CodesyncDaemon"),
+    )
 
     def fake_proc_run(cmd, **kwargs):
         calls.append([str(c) for c in cmd])
+        # Simulate standard non-elevated Windows UAC denying schtasks!
+        if platform_name == "win32" and cmd and str(cmd[0]).lower() == "schtasks":
+            return subprocess.CompletedProcess(cmd, 5, "", "ERROR: Access is denied.\n")
         return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
 
     monkeypatch.setattr(daemon.proc, "run", fake_proc_run)
 
     assert daemon.install_daemon() == 0
+    if platform_name == "win32":
+        assert "CodesyncDaemon" in win_reg
     assert daemon.status_daemon() == 0
     assert daemon.uninstall_daemon() == 0
+    if platform_name == "win32":
+        assert "CodesyncDaemon" not in win_reg
 
     flat = [" ".join(c) for c in calls]
     if platform_name == "win32":
-        assert any("schtasks /Create" in c and "CodesyncDaemon" in c for c in flat)
-        assert any("schtasks /Create" in c and "CodesyncLockFlush" in c for c in flat)
-        assert any("schtasks /Run" in c for c in flat)
-        assert any("schtasks /Delete" in c and "CodesyncDaemon" in c for c in flat)
-        assert any("schtasks /Delete" in c and "CodesyncLockFlush" in c for c in flat)
+        assert any("Start-Process" in c for c in flat)
+        assert not any("schtasks /Create /F /SC ONLOGON" in c for c in flat)
     elif platform_name == "darwin":
         assert any("launchctl load" in c for c in flat)
         assert any("launchctl unload" in c for c in flat)
@@ -258,3 +276,40 @@ def test_session_lock_triggers_immediate_flush_without_debounce_and_unlock_syncs
     # Unlocking screen immediately triggers remote calibration!
     assert eng.step(now_mono=20.0, now_wall=110.0, session_unlocked=True) == 0
     assert events[-1] == "full"
+
+
+def test_unmounted_external_drive_waits_quietly_and_syncs_upon_mount(
+    tmp_path: Path, monkeypatch,
+):
+    cfg_file = paths.config_file()
+    external_root = tmp_path / "ExternalDriveH" / "SyncRepos"
+    cfg = cfg_mod.Config(
+        code_roots=[str(external_root)],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(external_root)),
+    )
+    cfg_file.write_text(cfg_mod._to_toml(cfg), encoding="utf-8")
+    monkeypatch.setattr(paths, "config_file", lambda: cfg_file)
+
+    # 1. CLI preflight allows daemon install/run/flush while external drive is unplugged!
+    for sub in ("install", "run", "flush"):
+        parsed = cli._build_parser().parse_args(["daemon", sub])
+        assert cli._ensure_runtime_config(parsed) is True
+
+    # 2. DaemonEngine waits quietly without log spam while unplugged, then auto-syncs on mount!
+    full_syncs: list[str] = []
+    monkeypatch.setattr(daemon.sync_mod, "run_sync", lambda **kw: full_syncs.append("full") or 0)
+    monkeypatch.setattr(daemon, "probe_remote_inventory", lambda owner: {})
+
+    eng = daemon.DaemonEngine()
+    assert eng.step(now_mono=1.0, now_wall=100.0) == 0
+    assert eng.step(now_mono=16.0, now_wall=115.0) == 0
+    assert full_syncs == []
+    assert daemon.load_daemon_state()["last_result"] == "waiting"
+    log_lines = paths.daemon_log_file().read_text(encoding="utf-8").splitlines()
+    assert sum("等待代码目录就绪" in ln for ln in log_lines) == 1
+
+    # Plug in external drive!
+    external_root.mkdir(parents=True)
+    assert eng.step(now_mono=31.0, now_wall=130.0) == 0
+    assert full_syncs == ["full"]
+    assert daemon.load_daemon_state()["last_result"] == "ok"

@@ -88,6 +88,12 @@ def _can_prompt() -> bool:
 def _runtime_root_problems(cfg, args):
     from codesync import config
 
+    if args.command == "daemon":
+        # Daemon install/run/flush must tolerate unmounted removable drives
+        # (e.g. external H:\SyncRepos unplugged at boot or lock screen): the
+        # daemon loop polls code_root_problems every tick and syncs automatically
+        # as soon as the drive mounts.
+        return []
     problems = config.code_root_problems(cfg)
     if problems or args.command not in {"sync", "pull", "push"}:
         return problems

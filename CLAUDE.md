@@ -1132,6 +1132,9 @@ argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让�
   对应 `<owner>/codesync-root-files`（与 `codesync-journal` 一样从常规仓库扫描与归档中排除）。
 - **守护进程边界（`daemon.py`）**：所有系统服务与通知调用必须经 `proc.run`（受 `test_timeout_coverage.py` 门禁保护），
   单实例持有 `daemon.lock`，同步周期持有 `daemon-sync.lock`，且后台默认 `archive_on_delete = false`。
+  Windows 自启统一写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（免管理员权限），不能强依赖会触发
+  UAC `Access is denied` 的 `schtasks /SC ONLOGON`；外挂移动盘未挂载时 `daemon` 必须保持存活待机（fail-closed），
+  插入盘符后自动恢复同步。
 
 ## 测试
 

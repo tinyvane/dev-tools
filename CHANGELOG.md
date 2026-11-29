@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [2.40.3] - 2026-11-30
+
+### Fixed
+
+- **修复 Windows 后台守护执行 `git.exe` / `gh.exe` 时闪烁弹出黑框窗口**：`pythonw.exe` 本身无控制台，
+  此前派生控制台子进程时未携带 `CREATE_NO_WINDOW`（`0x08000000`），导致 Windows 为每个 `git.exe`
+  单独分配可见控制台窗口一闪而过。现已在 `proc.run` 对所有捕获及无头后台子进程（含 `capture=False` 的后台
+  `git clone`）强制注入 `CREATE_NO_WINDOW` 与静默句柄，实现后台 100% 零窗口无感同步。
+
 ## [2.40.2] - 2026-11-30
 
 ### Fixed

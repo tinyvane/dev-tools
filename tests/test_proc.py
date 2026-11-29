@@ -157,3 +157,25 @@ def test_codesync_timeout_scale_applies_at_module_load(monkeypatch):
     finally:
         monkeypatch.delenv("CODESYNC_TIMEOUT_SCALE")
         importlib.reload(proc)
+
+
+def test_windows_subprocesses_use_create_no_window_to_prevent_console_popups(monkeypatch):
+    monkeypatch.setattr(proc.os, "name", "nt")
+    monkeypatch.setenv("CODESYNC_HEADLESS", "1")
+    seen_run = {}
+    seen_popen = {}
+
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: (
+        seen_run.update(kwargs), subprocess.CompletedProcess(argv, 0, "", "")
+    )[1])
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: (
+        seen_popen.update(kwargs), _FakePopen(argv, **kwargs)
+    )[1])
+
+    proc.run(["git", "status"], timeout=proc.T_QUICK)
+    assert seen_run["creationflags"] & 0x08000000
+
+    proc.run(["git", "clone"], timeout=proc.T_NET_CLONE, capture=False)
+    assert seen_popen["creationflags"] & 0x08000000
+    assert seen_popen["stdout"] == subprocess.DEVNULL
+    assert seen_popen["stderr"] == subprocess.DEVNULL

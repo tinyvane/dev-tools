@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -89,6 +90,7 @@ def _terminate_process_tree(child: subprocess.Popen) -> None:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 timeout=10,
                 check=False,
             )
@@ -123,6 +125,21 @@ def _timeout_result(argv: list[str], timeout: int) -> subprocess.CompletedProces
     )
 
 
+def _is_windows_headless() -> bool:
+    return os.name == "nt" and (
+        os.environ.get("CODESYNC_HEADLESS") == "1"
+        or sys.stdout is None
+    )
+
+
+def _windows_no_window_flag(*, capture: bool) -> int:
+    if os.name != "nt":
+        return 0
+    if capture or _is_windows_headless():
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
+
+
 def run(
     argv: list[str],
     *,
@@ -144,15 +161,22 @@ def run(
     }
     if cwd is not None:
         kwargs["cwd"] = cwd
+    headless_win = _is_windows_headless()
+    no_win_flag = _windows_no_window_flag(capture=capture)
     if capture:
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.PIPE
+    elif headless_win:
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
     if stdin_devnull:
         kwargs["stdin"] = subprocess.DEVNULL
     child_env = _child_environment(argv, env)
     if child_env is not None:
         kwargs["env"] = child_env
     if not _needs_tree_timeout(argv):
+        if no_win_flag:
+            kwargs["creationflags"] = no_win_flag
         try:
             return subprocess.run(argv, timeout=timeout, **kwargs)
         except subprocess.TimeoutExpired:
@@ -168,7 +192,8 @@ def run(
 
     try:
         if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            new_group = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+            kwargs["creationflags"] = new_group | no_win_flag
         else:
             kwargs["start_new_session"] = True
         child = subprocess.Popen(argv, **kwargs)

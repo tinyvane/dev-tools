@@ -1041,6 +1041,9 @@ def run_daemon(*, once: bool = False) -> int:
         engine = DaemonEngine()
         return engine.step(force_full=True)
 
+    if not once and os.name == "nt":
+        os.environ["CODESYNC_HEADLESS"] = "1"
+
     lock = DaemonSingleInstanceLock()
     if not lock.acquire():
         running, pid = is_daemon_running()
@@ -1302,12 +1305,21 @@ def _start_windows_daemon_detached(pythonw: Path, launcher: Path) -> bool:
         **os.environ,
         "CS_PYTHONW": str(pythonw),
         "CS_LAUNCHER_ARG": f'"{launcher}"',
+        "CS_CMDLINE": f'"{pythonw}" "{launcher}"',
     }
+    ps_launch = (
+        "try { "
+        "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }; "
+        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:CS_CMDLINE; ProcessStartupInformation = $si }; "
+        "if ($r.ReturnValue -ne 0) { throw 'cim failed' } "
+        "} catch { "
+        "Start-Process -WindowStyle Hidden -FilePath $env:CS_PYTHONW -ArgumentList @($env:CS_LAUNCHER_ARG) "
+        "}"
+    )
     res = proc.run(
         [
             ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-            "-Command",
-            "Start-Process -WindowStyle Hidden -FilePath $env:CS_PYTHONW -ArgumentList @($env:CS_LAUNCHER_ARG)",
+            "-Command", ps_launch,
         ],
         timeout=proc.T_LOCAL,
         env=env,
@@ -1341,6 +1353,7 @@ def _write_windows_pyw(target: Path, subcommand: str) -> Path:
     log_path = str(paths.daemon_log_file())
     script = (
         "import os, sys\n"
+        "os.environ['CODESYNC_HEADLESS'] = '1'\n"
         f"log_path = {log_path!r}\n"
         "if sys.stdout is None or sys.stderr is None:\n"
         "    os.makedirs(os.path.dirname(log_path), exist_ok=True)\n"

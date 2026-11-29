@@ -391,13 +391,21 @@ _WIN_TOAST_PS = (
 )
 
 
+def _find_windows_powershell() -> str:
+    if os.name == "nt":
+        found = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+        if found:
+            return found
+    return "powershell.exe"
+
+
 def send_desktop_notification(title: str, message: str) -> bool:
     """Best-effort native desktop notification via `proc.run` (never raises)."""
     clean_title = (title or "codesync").strip()[:100]
     clean_body = (message or "").strip()[:240]
     try:
         if sys.platform == "win32":
-            ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe") or "powershell.exe"
+            ps = _find_windows_powershell()
             env = {
                 **os.environ,
                 "CODESYNC_NOTIFY_TITLE": clean_title,
@@ -1289,7 +1297,7 @@ def _start_windows_daemon_detached(pythonw: Path, launcher: Path) -> bool:
         _daemon_stop_file().unlink()
     except OSError:
         pass
-    ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe") or "powershell.exe"
+    ps = _find_windows_powershell()
     env = {
         **os.environ,
         "CS_PYTHONW": str(pythonw),

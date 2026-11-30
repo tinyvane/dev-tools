@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 
 from codesync import output, proc
 
@@ -38,6 +40,21 @@ def gh_username() -> str | None:
     return login or None
 
 
+def _can_prompt_login() -> bool:
+    """True only when a human can complete the interactive `gh auth login`.
+
+    The background daemon (CODESYNC_HEADLESS=1, launchd/systemd/pythonw with no
+    TTY) must never start an interactive login: nobody can finish the browser
+    flow, so the whole sync cycle would block forever.
+    """
+    if os.environ.get("CODESYNC_HEADLESS") == "1":
+        return False
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def ensure_gh_authenticated() -> bool:
     """Idempotent: if not authed, kick off interactive `gh auth login`.
     Returns True on success, False otherwise.
@@ -54,6 +71,12 @@ def ensure_gh_authenticated() -> bool:
         return True
     if authenticated is None:
         output.err("gh auth status 超时或不可用，跳过 GitHub 操作")
+        return False
+
+    if not _can_prompt_login():
+        output.err("GitHub 未登录或 gh token 已失效，当前为后台/非交互环境，无法发起浏览器登录。")
+        output.detail("  在这台机器的终端运行：gh auth login -h github.com --web --git-protocol ssh")
+        output.detail("  登录后重新运行 codesync sync（后台守护进程下一轮会自动恢复）。")
         return False
 
     output.section("GitHub 认证")

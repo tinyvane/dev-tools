@@ -639,6 +639,43 @@ def send_desktop_notification(title: str, message: str) -> bool:
 
 # ---------- Screen lock / unlock detection ----------
 
+ROOT_PROBE_TIMEOUT_SEC = 20.0
+
+
+def _start_root_access_probe(roots) -> threading.Event:
+    """List each code root in a worker thread; the event is set once all return.
+
+    `opendir` on a root can block indefinitely instead of failing: macOS holds
+    it while a TCC consent dialog ("Python wants to access a removable volume")
+    waits for a click, and a dead network mount behaves the same. Probing off
+    the main loop keeps the daemon responsive and lets it report the reason.
+    """
+    done = threading.Event()
+
+    def _work() -> None:
+        for root in roots:
+            try:
+                with os.scandir(root) as it:
+                    next(it, None)
+            except OSError:
+                pass
+        done.set()
+
+    threading.Thread(target=_work, name="codesync-root-probe", daemon=True).start()
+    return done
+
+
+def _root_blocked_reason(roots) -> str:
+    shown = ", ".join(str(r) for r in roots) or "-"
+    if sys.platform == "darwin":
+        return (
+            f"代码目录无响应 ({shown})：macOS 可能正在等待隐私授权。请在这台 Mac 上点击"
+            "“允许 Python 访问可移除宗卷上的文件”弹窗，或在 系统设置→隐私与安全性→完全磁盘访问权限 "
+            "中加入 Python；授权后守护进程会自动继续"
+        )
+    return f"代码目录无响应 ({shown})：挂载点或网络盘可能已失联，恢复后守护进程会自动继续"
+
+
 def _probe_screen_locked() -> bool | None:
     """Best-effort screen-lock state probe on macOS and Linux (`None` if unknown)."""
     try:
@@ -866,6 +903,7 @@ class DaemonEngine:
         self.last_step_end_wall: float | None = None
         self.prev_screen_locked: bool | None = None
         self.roots_unavailable_reason: str | None = None
+        self.root_probe_done: threading.Event | None = None
         self.synced_count: int = 0
         self.started_at: str = _utc_now_iso()
         self.last_local_scan_at: str | None = None
@@ -1114,6 +1152,19 @@ class DaemonEngine:
             self._persist_state()
             return 2
 
+        if self.root_probe_done is None or self.root_probe_done.is_set():
+            self.root_probe_done = _start_root_access_probe(cfg.code_roots_expanded)
+        if not self.root_probe_done.wait(ROOT_PROBE_TIMEOUT_SEC):
+            reason = _root_blocked_reason(cfg.code_roots_expanded)
+            if self.roots_unavailable_reason != reason:
+                log_daemon(reason)
+                send_desktop_notification("codesync: 代码目录无响应", reason)
+                self.roots_unavailable_reason = reason
+            self.last_result = "waiting"
+            self.last_detail = reason
+            self._persist_state()
+            return 0
+
         root_problems = cfg_mod.code_root_problems(cfg)
         if root_problems:
             first = root_problems[0]
@@ -1327,7 +1378,9 @@ def run_daemon(*, once: bool = False) -> int:
         engine = DaemonEngine()
         return engine.step(force_full=True)
 
-    if not once and os.name == "nt":
+    if not once:
+        # All platforms: the daemon has no human attached (launchd/systemd/pythonw),
+        # so interactive prompts such as `gh auth login` must fail fast instead.
         os.environ["CODESYNC_HEADLESS"] = "1"
 
     lock = DaemonSingleInstanceLock()

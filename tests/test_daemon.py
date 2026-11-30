@@ -455,3 +455,49 @@ def test_foreground_sync_lock_timeout_fails_closed(tmp_path: Path, monkeypatch, 
     combined = captured.out + captured.err
     assert "等待后台守护进程释放同步锁超时" in combined
     assert not daemon._daemon_yield_file().exists()
+
+
+def test_blocked_code_root_keeps_daemon_responsive_then_recovers(tmp_path: Path, monkeypatch):
+    import threading
+
+    root = tmp_path / "SyncRepos"
+    root.mkdir()
+    fake_cfg = cfg_mod.Config(
+        code_roots=[str(root)],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(root)),
+        daemon=cfg_mod.DaemonConfig(poll_seconds=15, notifications=False),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
+    monkeypatch.setattr("codesync.updater.enforce_up_to_date", lambda *a, **k: True)
+    monkeypatch.setattr(daemon, "ROOT_PROBE_TIMEOUT_SEC", 0.01)
+    notes: list[str] = []
+    monkeypatch.setattr(daemon, "send_desktop_notification", lambda t, m: notes.append(t) or True)
+    full_syncs: list[str] = []
+    monkeypatch.setattr(daemon.sync_mod, "run_sync", lambda **kw: full_syncs.append("full") or 0)
+    monkeypatch.setattr(daemon, "probe_remote_inventory", lambda owner: {})
+
+    hung = threading.Event()  # never set: simulates opendir blocked on a TCC prompt
+    probes: list[threading.Event] = []
+    monkeypatch.setattr(daemon, "_start_root_access_probe", lambda roots: probes.append(hung) or hung)
+
+    eng = daemon.DaemonEngine()
+    assert eng.step(now_mono=100.0, now_wall=1000.0) == 0
+    assert eng.step(now_mono=115.0, now_wall=1015.0) == 0
+    state = daemon.load_daemon_state()
+    assert state["last_result"] == "waiting"
+    assert "代码目录无响应" in state["last_detail"]
+    assert full_syncs == []
+    assert len(notes) == 1          # notified once, not every tick
+    assert len(probes) == 1         # a still-blocked probe is not re-spawned
+
+    hung.set()                      # user clicked "Allow"
+    monkeypatch.setattr(daemon, "_start_root_access_probe", lambda roots: _set_event())
+    assert eng.step(now_mono=130.0, now_wall=1030.0) == 0
+    assert full_syncs == ["full"]
+
+
+def _set_event():
+    import threading
+    ev = threading.Event()
+    ev.set()
+    return ev

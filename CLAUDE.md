@@ -1136,6 +1136,16 @@ argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让�
   UAC `Access is denied` 的 `schtasks /SC ONLOGON`；外挂移动盘未挂载时 `daemon` 必须保持存活待机（fail-closed），
   插入盘符后自动恢复同步。
 
+**守护进程无人值守不变量（v2.40.5）**：
+- 守护进程里**永远不能出现等待人类的阻塞点**。`auth.ensure_gh_authenticated()` 只有在
+  `auth._can_prompt_login()`（stdin 是 TTY 且无 `CODESYNC_HEADLESS`）时才启动交互 `gh auth login`；
+  `run_daemon()` 在所有平台设置 `CODESYNC_HEADLESS=1`。新增任何交互提示都必须走同样的判断。
+- `DaemonEngine.step()` 在 `code_root_problems` 之前用 `_start_root_access_probe` 在后台线程
+  `scandir` 每个 root，`ROOT_PROBE_TIMEOUT_SEC`（20s）内不返回就进入 `waiting`。原因：macOS TCC
+  对外接卷/受保护目录的首次访问会让 `opendir` 阻塞到用户点击弹窗；死网络盘同理。主循环必须始终能
+  响应 `daemon.stop`。仍阻塞的探测线程不得重复派生（`root_probe_done` 未 set 时复用）。
+
+
 ## 测试
 
 ```bash

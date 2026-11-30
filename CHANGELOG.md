@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [2.40.5] - 2026-12-01
+
+### Fixed
+
+- **后台守护进程不再因 gh token 失效而永久挂起**：此前 `ensure_gh_authenticated()` 在 token 失效时
+  无条件启动交互式 `gh auth login --web`；守护进程（Windows pythonw / macOS launchd）无人能完成浏览器
+  授权，首轮对齐因此无限阻塞（实测 i512400 卡在“GitHub 认证”4.5 小时）。现仅在真实 TTY 且未设置
+  `CODESYNC_HEADLESS` 时才发起登录；否则立即报错并给出 `gh auth login` 修复命令，本轮跳过 GitHub 操作。
+  守护进程现在在所有平台（不再仅 Windows）设置 `CODESYNC_HEADLESS=1`。
+- **代码目录无响应时守护进程保持可控**：macOS 首次让 launchd 下的 Python 访问外接卷（如
+  `~/SyncRepos -> /Volumes/DevSSD`）时，`opendir` 会一直阻塞到用户点击 TCC 授权弹窗，守护进程随之
+  冻结：不响应 `daemon.stop`、`daemon status` 也看不出原因。现每轮先在后台线程探测 code roots，
+  20 秒无响应即标记为 `waiting`、写日志并发一次桌面通知（说明需在“隐私与安全性”中授权），
+  授权或挂载恢复后自动执行首轮全量对齐；仍被阻塞的探测不会重复派生线程。
+
 ## [2.40.4] - 2026-11-30
 
 ### Fixed

@@ -698,14 +698,36 @@ def main(argv: list[str] | None = None) -> int:
         from codesync.updater import enforce_up_to_date
         if not enforce_up_to_date():
             return 1
+        from codesync.daemon import acquire_foreground_sync_lock, is_daemon_running
         from codesync.rename import rename_repo
+        if is_daemon_running()[0]:
+            try:
+                with acquire_foreground_sync_lock(timeout_sec=300.0) as locked:
+                    if not locked:
+                        return 1
+                    return rename_repo(args.names, local_only=args.local_only)
+            except KeyboardInterrupt:
+                output.info("已取消。")
+                return 130
         return rename_repo(args.names, local_only=args.local_only)
 
     if args.command == "delete":
         from codesync.updater import enforce_up_to_date
         if not enforce_up_to_date():
             return 1
+        from codesync.daemon import acquire_foreground_sync_lock, is_daemon_running
         from codesync.delete import delete_repo
+        if is_daemon_running()[0]:
+            try:
+                with acquire_foreground_sync_lock(timeout_sec=300.0) as locked:
+                    if not locked:
+                        return 1
+                    return delete_repo(
+                        args.name, yes=args.yes, local_only=args.local_only,
+                    )
+            except KeyboardInterrupt:
+                output.info("已取消。")
+                return 130
         return delete_repo(
             args.name, yes=args.yes, local_only=args.local_only,
         )

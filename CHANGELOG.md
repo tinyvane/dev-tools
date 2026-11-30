@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [2.40.4] - 2026-11-30
+
+### Fixed
+
+- **修复守护进程执行后台同步期间运行 `codesync sync` 无输出卡住及 `daemon status` 无运行记录问题**：
+  - **前台立即提示与秒级抢占接管（`daemon.yield`）**：此前后台守护在慢速磁盘（如外挂移动硬盘 `H:\SyncRepos`）执行百仓全量同步时，前台 `codesync sync` 在打印任何内容前静默阻塞等待 `daemon-sync.lock`（最长 300s 无任何输出，且超时未做互斥失败拦截）。现改为前台检测到锁占用时立即打印当前后台任务与 PID，并写入 `daemon.yield` 通知后台在当前单仓 Git 操作收尾后立即让出同步锁（无需等完整轮百仓扫完）；前台完成后后台自动对齐本地基线，不重复全量重扫。
+  - **启动即持久化运行状态**：`daemon run` 获取单实例锁后立即写入 `daemon-state.json`（含 `pid` 与实时 `active_sync` 当前任务描述），修复刚启动首轮全量同步期间执行 `codesync daemon status` 显示“当前进程: 运行中”却提示“尚无守护进程运行记录”的割裂提示。
+  - **增强 Windows 守护进程热重启**：`daemon install` / `uninstall` 停止旧进程时若优雅退出超时，自动定位并清理残留 `run_daemon.pyw` 进程，确保版本升级后新守护进程 100% 生效。
+
 ## [2.40.3] - 2026-11-30
 
 ### Fixed

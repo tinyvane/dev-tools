@@ -55,6 +55,10 @@ MAX_LOG_BYTES = 5 * 1024 * 1024
 NOTIFICATION_COOLDOWN_SEC = 4 * 3600
 FULL_SYNC_BACKSTOP_SEC = 3600
 WAKE_JUMP_THRESHOLD_SEC = 45.0
+DAEMON_YIELDED_RC = 75
+_YIELD_STALE_SEC = 360.0
+
+_ABORTABLE_BG_SYNC = False
 
 WINDOWS_TASK_NAME = "CodesyncDaemon"
 WINDOWS_LOCK_TASK_NAME = "CodesyncLockFlush"
@@ -243,7 +247,7 @@ def daemon_sync_mutex(timeout_sec: float = 120.0) -> Iterator[bool]:
     mutex_path = paths.config_dir() / "daemon-sync.lock"
     handle = mutex_path.open("a+b")
     acquired = False
-    deadline = time.monotonic() + max(0.5, timeout_sec)
+    deadline = time.monotonic() + max(0.0, timeout_sec)
     try:
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
@@ -258,6 +262,196 @@ def daemon_sync_mutex(timeout_sec: float = 120.0) -> Iterator[bool]:
             time.sleep(0.2)
         yield acquired
     finally:
+        if acquired:
+            _unlock_file(handle.fileno())
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def is_sync_mutex_locked() -> bool:
+    """Non-blocking probe returning True when `daemon-sync.lock` is currently held."""
+    mutex_path = paths.config_dir() / "daemon-sync.lock"
+    if not mutex_path.exists():
+        return False
+    try:
+        handle = mutex_path.open("a+b")
+    except OSError:
+        return False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            return False
+        if _try_lock_file_nonblocking(handle.fileno()):
+            _unlock_file(handle.fileno())
+            return False
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def _daemon_yield_file() -> Path:
+    return paths.config_dir() / "daemon.yield"
+
+
+def _foreground_done_file() -> Path:
+    return paths.config_dir() / "foreground-sync.json"
+
+
+def request_daemon_yield() -> None:
+    """Signal a running background daemon sync cycle to yield `daemon-sync.lock`."""
+    try:
+        paths.ensure_config_dir()
+        payload = json.dumps({"pid": os.getpid(), "created_at": time.time()}) + "\n"
+        _daemon_yield_file().write_text(payload, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_daemon_yield() -> None:
+    try:
+        _daemon_yield_file().unlink()
+    except OSError:
+        pass
+
+
+def _has_fresh_yield_request() -> bool:
+    yf = _daemon_yield_file()
+    if not yf.exists():
+        return False
+    try:
+        raw = json.loads(yf.read_text(encoding="utf-8", errors="replace"))
+        created_at = float(raw.get("created_at", 0.0))
+        if created_at > 0 and (time.time() - created_at) > _YIELD_STALE_SEC:
+            clear_daemon_yield()
+            return False
+        return True
+    except (OSError, ValueError, TypeError):
+        try:
+            if (time.time() - yf.stat().st_mtime) > _YIELD_STALE_SEC:
+                clear_daemon_yield()
+                return False
+        except OSError:
+            return False
+        return True
+
+
+@contextmanager
+def _abortable_background_sync() -> Iterator[None]:
+    global _ABORTABLE_BG_SYNC
+    prev = _ABORTABLE_BG_SYNC
+    _ABORTABLE_BG_SYNC = True
+    try:
+        yield
+    finally:
+        _ABORTABLE_BG_SYNC = prev
+
+
+def should_abort_background_sync() -> bool:
+    """True at inter-repo boundaries when background sync should yield to user/stop."""
+    if not _ABORTABLE_BG_SYNC:
+        return False
+    return _daemon_stop_file().exists() or _has_fresh_yield_request()
+
+
+def notify_foreground_sync_completed() -> None:
+    """Record foreground full-sync completion so the daemon refreshes baselines without re-syncing."""
+    if not paths.config_dir().exists():
+        return
+    try:
+        payload = json.dumps({"completed_at": _utc_now_iso(), "wall": time.time()}) + "\n"
+        _foreground_done_file().write_text(payload, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _read_foreground_sync_wall() -> float:
+    target = _foreground_done_file()
+    if not target.exists():
+        return 0.0
+    try:
+        data = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        return float(data.get("wall", 0.0))
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+@contextmanager
+def acquire_foreground_sync_lock(timeout_sec: float = 300.0) -> Iterator[bool]:
+    """Acquire `daemon-sync.lock` for an interactive CLI command with visible preemption."""
+    paths.ensure_config_dir()
+    mutex_path = paths.config_dir() / "daemon-sync.lock"
+    handle = mutex_path.open("a+b")
+    acquired = False
+    notified_wait = False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"0\n")
+            handle.flush()
+
+        if _try_lock_file_nonblocking(handle.fileno()):
+            acquired = True
+            yield True
+            return
+
+        state_data = load_daemon_state()
+        _, running_pid = is_daemon_running()
+        pid = running_pid or (state_data.get("pid") if isinstance(state_data.get("pid"), int) else None)
+        pid_note = f" (PID {pid})" if pid else ""
+        active_desc = str(
+            state_data.get("active_sync")
+            or state_data.get("last_detail")
+            or "后台同步"
+        )
+        output.info(
+            output.hilite(
+                f"  ⏳ 后台守护进程{pid_note} 正在执行「{active_desc}」，正在通知后台让出同步锁并接管（Ctrl+C 可取消）...",
+                "yellow",
+            )
+        )
+        notified_wait = True
+        request_daemon_yield()
+        started = time.monotonic()
+        deadline = started + max(0.5, timeout_sec)
+        next_report = started + 10.0
+
+        while True:
+            if _try_lock_file_nonblocking(handle.fileno()):
+                acquired = True
+                clear_daemon_yield()
+                output.good("  ✓ 已接管同步锁，开始执行前台操作。")
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                clear_daemon_yield()
+                output.err(
+                    f"等待后台守护进程释放同步锁超时（>{int(timeout_sec)}s），为避免并发冲突已中止。"
+                )
+                output.detail(f"  可查看后台日志定位当前仓库操作: {paths.daemon_log_file()}")
+                break
+            if now >= next_report:
+                elapsed = int(now - started)
+                output.detail(
+                    f"    仍在等待后台当前单仓 Git 操作安全收尾（已等待 {elapsed}s；日志: {paths.daemon_log_file()}）..."
+                )
+                next_report = now + 10.0
+            time.sleep(0.2)
+
+        yield acquired
+    except KeyboardInterrupt:
+        if notified_wait:
+            clear_daemon_yield()
+        raise
+    finally:
+        if notified_wait and not acquired:
+            clear_daemon_yield()
         if acquired:
             _unlock_file(handle.fileno())
         try:
@@ -656,6 +850,11 @@ class DaemonEngine:
 
     def __init__(self) -> None:
         self.initialized = False
+        self.initial_sync_completed = False
+        self.needs_rebaseline_after_yield = False
+        self.seen_fg_wall: float = _read_foreground_sync_wall()
+        self.active_sync: str | None = None
+        self.active_since: str | None = None
         self.repo_baselines: dict[str, tuple[int, int, int, int, int]] = {}
         self.repo_paths: dict[str, Path] = {}
         self.repo_last_change: dict[str, float] = {}
@@ -697,6 +896,8 @@ class DaemonEngine:
         new_baselines: dict[str, tuple[int, int, int, int, int]] = {}
         new_paths: dict[str, Path] = {}
         for repo in all_repos:
+            if _daemon_stop_file().exists() or _has_fresh_yield_request():
+                return
             key = shadow_wip.normalize_repo_key(repo)
             new_baselines[key] = scan_repo_signature(repo, skip_rel_dirs=exclude_map.get(repo))
             new_paths[key] = repo
@@ -732,40 +933,67 @@ class DaemonEngine:
             "last_full_sync_at": self.last_full_sync_at,
             "last_result": self.last_result,
             "last_detail": self.last_detail,
+            "active_sync": self.active_sync,
+            "active_since": self.active_since,
             "synced_count": self.synced_count,
             "pending_repos": pending,
         })
 
-    def _run_full_cycle(self, cfg: cfg_mod.Config, reason: str, now_mono: float) -> int:
+    def _run_full_cycle(
+        self, cfg: cfg_mod.Config, reason: str, now_mono: float, *, abortable: bool = True,
+    ) -> int:
         log_daemon(f"触发全量静默同步 ({reason})")
-        with daemon_sync_mutex() as locked:
-            if not locked:
-                log_daemon("已有同步任务在运行，跳过本轮全量同步")
-                return 0
-            rc = sync_mod.run_sync(daemon_mode=True, interactive=False)
-            drained = followups.last_printed()
-            daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
-            self._notify_followups(drained, enabled=daemon_cfg.notifications)
-            self.last_full_sync_mono = now_mono
-            self.last_remote_check_mono = now_mono
-            self.last_full_sync_at = _utc_now_iso()
-            self.repo_last_change.clear()
-            self.root_last_change = None
-            self._refresh_baselines(cfg)
-            if cfg.auto_clone and cfg.auto_clone.owner:
-                probed = probe_remote_inventory(cfg.auto_clone.owner)
-                if probed is not None:
-                    self.remote_cache = probed
-            self.synced_count += 1
-            if rc == 0:
-                self.last_result = "warning" if drained else "ok"
-                self.last_detail = f"全量同步完成 ({reason})"
-                log_daemon(self.last_detail)
-            else:
-                self.last_result = "error"
-                self.last_detail = f"全量同步返回码 {rc} ({reason})"
-                log_daemon(self.last_detail)
-            return rc
+        self.active_sync = reason
+        self.active_since = _utc_now_iso()
+        self._persist_state()
+        try:
+            with daemon_sync_mutex() as locked:
+                if not locked:
+                    log_daemon("已有同步任务在运行，跳过本轮全量同步")
+                    return 0
+                if abortable:
+                    with _abortable_background_sync():
+                        rc = sync_mod.run_sync(daemon_mode=True, interactive=False)
+                        aborted = (rc == DAEMON_YIELDED_RC) or should_abort_background_sync()
+                else:
+                    rc = sync_mod.run_sync(daemon_mode=True, interactive=False)
+                    aborted = False
+
+                if aborted:
+                    followups.clear()
+                    self.needs_rebaseline_after_yield = True
+                    self.last_result = "ok"
+                    self.last_detail = "已让出同步锁给前台命令"
+                    log_daemon("检测到前台同步或停止请求，已安全让出同步锁")
+                    return DAEMON_YIELDED_RC
+
+                self.initial_sync_completed = True
+                drained = followups.last_printed()
+                daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
+                self._notify_followups(drained, enabled=daemon_cfg.notifications)
+                self.last_full_sync_mono = now_mono
+                self.last_remote_check_mono = now_mono
+                self.last_full_sync_at = _utc_now_iso()
+                self.repo_last_change.clear()
+                self.root_last_change = None
+                self._refresh_baselines(cfg)
+                if cfg.auto_clone and cfg.auto_clone.owner:
+                    probed = probe_remote_inventory(cfg.auto_clone.owner)
+                    if probed is not None:
+                        self.remote_cache = probed
+                self.synced_count += 1
+                if rc == 0:
+                    self.last_result = "warning" if drained else "ok"
+                    self.last_detail = f"全量同步完成 ({reason})"
+                    log_daemon(self.last_detail)
+                else:
+                    self.last_result = "error"
+                    self.last_detail = f"全量同步返回码 {rc} ({reason})"
+                    log_daemon(self.last_detail)
+                return rc
+        finally:
+            self.active_sync = None
+            self.active_since = None
 
     def _run_settled_repos_cycle(
         self, cfg: cfg_mod.Config, settled_keys: list[str], now_mono: float,
@@ -780,69 +1008,89 @@ class DaemonEngine:
         if len(repos) > 5:
             names += f" 等 {len(repos)} 个"
         log_daemon(f"本地防抖到期，同步仓库: {names}")
+        self.active_sync = f"同步变更仓库 ({names})"
+        self.active_since = _utc_now_iso()
+        self._persist_state()
 
-        with daemon_sync_mutex() as locked:
-            if not locked:
-                return 0
-            from codesync.updater import enforce_up_to_date
-            if not enforce_up_to_date(cfg.update):
-                self.last_result = "error"
-                self.last_detail = "codesync 版本过旧，后台同步暂停（请运行 codesync -U）"
+        try:
+            with daemon_sync_mutex() as locked:
+                if not locked:
+                    return 0
+                from codesync.updater import enforce_up_to_date
+                if not enforce_up_to_date(cfg.update):
+                    self.last_result = "error"
+                    self.last_detail = "codesync 版本过旧，后台同步暂停（请运行 codesync -U）"
+                    log_daemon(self.last_detail)
+                    return 1
+
+                followups.clear()
+                sync_cfg = cfg.sync or cfg_mod.SyncConfig()
+                stall_enabled = sync_cfg.stall_bytes_per_sec > 0 and sync_cfg.stall_seconds > 0
+                git_transport.configure_http_stall_detection(
+                    bytes_per_sec=sync_cfg.stall_bytes_per_sec,
+                    seconds=sync_cfg.stall_seconds,
+                )
+                transport = git_transport.configure_ssh_command(
+                    multiplex_enabled=sync_cfg.ssh_multiplex,
+                    known_hosts_enabled=sync_cfg.github_known_hosts,
+                    stall_seconds=sync_cfg.stall_seconds if stall_enabled else 0,
+                )
+                net_workers = sync_cfg.net_workers or git_ops.default_net_workers(
+                    multiplexed=transport.mux.enabled,
+                )
+                _, exclude_map = self._discover_repos(cfg)
+                commit_cfg = cfg.commit or cfg_mod.CommitConfig()
+                pull_cfg = cfg.pull or cfg_mod.PullConfig()
+                skip_commit = set(commit_cfg.skip)
+
+                aborted = False
+                with _abortable_background_sync():
+                    try:
+                        if commit_cfg.enabled and commit_cfg.mode == "shadow":
+                            outcomes = shadow_wip.parallel_shadow_sync(
+                                repos,
+                                set(repos),
+                                max_workers=net_workers,
+                                skip_names=skip_commit,
+                                do_pull=True,
+                                do_push=True,
+                                rebase=pull_cfg.rebase,
+                                exclude_map=exclude_map,
+                            )
+                            aborted = any(o.yielded for o in outcomes) or should_abort_background_sync()
+                        else:
+                            if commit_cfg.enabled and not should_abort_background_sync():
+                                git_ops.auto_commit_dirty(
+                                    repos, skip_commit, max_workers=net_workers, exclude_map=exclude_map,
+                                )
+                            if not should_abort_background_sync():
+                                git_ops.parallel_op(repos, "push", max_workers=net_workers)
+                            aborted = should_abort_background_sync()
+                    finally:
+                        git_transport.close_github_master(transport.mux)
+
+                if aborted:
+                    followups.clear()
+                    self.needs_rebaseline_after_yield = True
+                    self.last_result = "ok"
+                    self.last_detail = "已让出同步锁给前台命令"
+                    log_daemon("检测到前台同步或停止请求，已安全让出同步锁")
+                    return DAEMON_YIELDED_RC
+
+                drained = followups.drain()
+                daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
+                self._notify_followups(drained, enabled=daemon_cfg.notifications)
+                for k in settled_keys:
+                    self.repo_last_change.pop(k, None)
+                self._refresh_baselines(cfg)
+                self.synced_count += 1
+                self.last_result = "warning" if drained else "ok"
+                self.last_detail = f"已静默同步 {names}"
                 log_daemon(self.last_detail)
-                return 1
-
-            followups.clear()
-            sync_cfg = cfg.sync or cfg_mod.SyncConfig()
-            stall_enabled = sync_cfg.stall_bytes_per_sec > 0 and sync_cfg.stall_seconds > 0
-            git_transport.configure_http_stall_detection(
-                bytes_per_sec=sync_cfg.stall_bytes_per_sec,
-                seconds=sync_cfg.stall_seconds,
-            )
-            transport = git_transport.configure_ssh_command(
-                multiplex_enabled=sync_cfg.ssh_multiplex,
-                known_hosts_enabled=sync_cfg.github_known_hosts,
-                stall_seconds=sync_cfg.stall_seconds if stall_enabled else 0,
-            )
-            net_workers = sync_cfg.net_workers or git_ops.default_net_workers(
-                multiplexed=transport.mux.enabled,
-            )
-            _, exclude_map = self._discover_repos(cfg)
-            commit_cfg = cfg.commit or cfg_mod.CommitConfig()
-            pull_cfg = cfg.pull or cfg_mod.PullConfig()
-            skip_commit = set(commit_cfg.skip)
-
-            try:
-                if commit_cfg.enabled and commit_cfg.mode == "shadow":
-                    shadow_wip.parallel_shadow_sync(
-                        repos,
-                        set(repos),
-                        max_workers=net_workers,
-                        skip_names=skip_commit,
-                        do_pull=True,
-                        do_push=True,
-                        rebase=pull_cfg.rebase,
-                        exclude_map=exclude_map,
-                    )
-                else:
-                    if commit_cfg.enabled:
-                        git_ops.auto_commit_dirty(
-                            repos, skip_commit, max_workers=net_workers, exclude_map=exclude_map,
-                        )
-                    git_ops.parallel_op(repos, "push", max_workers=net_workers)
-            finally:
-                git_transport.close_github_master(transport.mux)
-
-            drained = followups.drain()
-            daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
-            self._notify_followups(drained, enabled=daemon_cfg.notifications)
-            for k in settled_keys:
-                self.repo_last_change.pop(k, None)
-            self._refresh_baselines(cfg)
-            self.synced_count += 1
-            self.last_result = "warning" if drained else "ok"
-            self.last_detail = f"已静默同步 {names}"
-            log_daemon(self.last_detail)
-            return 0
+                return 0
+        finally:
+            self.active_sync = None
+            self.active_since = None
 
     def step(
         self,
@@ -943,20 +1191,58 @@ class DaemonEngine:
         wake_detected: bool,
         force_full: bool,
     ) -> int:
+        if not force_full and (
+            _daemon_stop_file().exists()
+            or _has_fresh_yield_request()
+            or is_sync_mutex_locked()
+        ):
+            self._persist_state()
+            return 0
+
+        fg_wall = _read_foreground_sync_wall()
+        if not force_full and fg_wall > self.seen_fg_wall:
+            self.seen_fg_wall = fg_wall
+            self.initialized = True
+            self.initial_sync_completed = True
+            self.needs_rebaseline_after_yield = False
+            self.repo_last_change.clear()
+            self.root_last_change = None
+            self._refresh_baselines(cfg)
+            self.last_full_sync_mono = mono
+            self.last_remote_check_mono = mono
+            self.last_full_sync_at = _utc_now_iso()
+            self.last_result = "ok"
+            self.last_detail = "前台同步已完成，已对齐本地基线"
+            log_daemon(self.last_detail)
+            self._persist_state()
+            return 0
+
+        if self.needs_rebaseline_after_yield:
+            self.needs_rebaseline_after_yield = False
+            if not self.initial_sync_completed:
+                self.initialized = False
+            else:
+                self._refresh_baselines(cfg)
 
         if force_full or not self.initialized:
             self.initialized = True
             rc = self._run_full_cycle(
-                cfg, "手动单次同步" if force_full else "守护进程启动首轮对齐", mono,
+                cfg,
+                "手动单次同步" if force_full else "守护进程启动首轮对齐",
+                mono,
+                abortable=(not force_full),
             )
             self._persist_state()
-            return rc
+            return 0 if rc == DAEMON_YIELDED_RC else rc
 
         # 1. Local signature scan
         all_repos, exclude_map = self._discover_repos(cfg)
         pub_skip = set(cfg.publish.skip) if cfg.publish else set()
         current_keys: set[str] = set()
         for repo in all_repos:
+            if _daemon_stop_file().exists() or _has_fresh_yield_request():
+                self._persist_state()
+                return 0
             key = shadow_wip.normalize_repo_key(repo)
             current_keys.add(key)
             self.repo_paths[key] = repo
@@ -1072,9 +1358,14 @@ def run_daemon(*, once: bool = False) -> int:
         stop_file.unlink()
     except OSError:
         pass
+    clear_daemon_yield()
+
+    engine = DaemonEngine()
+    engine.last_result = "starting"
+    engine.last_detail = "守护进程已启动，正在初始化"
+    engine._persist_state()
 
     watcher_ok = session_watcher.start()
-    engine = DaemonEngine()
     watcher_note = "，已启用 Win+L 锁屏实时监听" if watcher_ok else ""
     log_daemon(f"codesync daemon 启动 (PID {os.getpid()}){watcher_note}")
     try:
@@ -1237,8 +1528,38 @@ def _daemon_stop_file() -> Path:
     return paths.config_dir() / "daemon.stop"
 
 
-def _signal_daemon_stop(timeout_sec: float = 5.0) -> bool:
-    """Request any running daemon to exit cleanly via `daemon.stop`."""
+def _force_stop_windows_daemon() -> None:
+    """Terminate an unresponsive Windows `run_daemon.pyw` process after graceful timeout."""
+    if os.name != "nt":
+        return
+    ps = _find_windows_powershell()
+    launcher_str = str(_windows_launcher_path())
+    env = {
+        **os.environ,
+        "CS_DAEMON_MATCH": launcher_str,
+        "CS_SELF_PID": str(os.getpid()),
+    }
+    ps_kill = (
+        "$target = $env:CS_DAEMON_MATCH; "
+        "$selfPid = [int]$env:CS_SELF_PID; "
+        "$procs = Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" -ErrorAction SilentlyContinue; "
+        "foreach ($p in $procs) { "
+        "  if ($p.ProcessId -ne $selfPid -and $p.CommandLine -and "
+        "      ($p.CommandLine.IndexOf($target, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or "
+        "       $p.CommandLine -match 'codesync\\s+daemon\\s+run')) { "
+        "    & taskkill /PID $p.ProcessId /T /F *> $null "
+        "  } "
+        "}"
+    )
+    proc.run(
+        [ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_kill],
+        timeout=proc.T_LOCAL,
+        env=env,
+    )
+
+
+def _signal_daemon_stop(timeout_sec: float = 8.0) -> bool:
+    """Request any running daemon to exit cleanly via `daemon.stop`, falling back to termination."""
     running, _ = is_daemon_running()
     stop_file = _daemon_stop_file()
     if not running:
@@ -1261,7 +1582,22 @@ def _signal_daemon_stop(timeout_sec: float = 5.0) -> bool:
                 pass
             return True
         time.sleep(0.1)
-    return not is_daemon_running()[0]
+
+    if os.name == "nt" and is_daemon_running()[0]:
+        _force_stop_windows_daemon()
+        force_deadline = time.monotonic() + 3.0
+        while time.monotonic() < force_deadline:
+            if not is_daemon_running()[0]:
+                break
+            time.sleep(0.1)
+
+    stopped = not is_daemon_running()[0]
+    if stopped:
+        try:
+            stop_file.unlink()
+        except OSError:
+            pass
+    return stopped
 
 
 def _set_windows_run_autostart(command: str) -> None:
@@ -1619,6 +1955,13 @@ def status_daemon() -> int:
     output.info(f"  当前进程: {run_str}")
 
     if state_data:
+        active_sync = state_data.get("active_sync")
+        if running and active_sync:
+            since = state_data.get("active_since")
+            since_note = f"（始于 {since}）" if since else ""
+            output.info(
+                f"  当前任务: {output.hilite(f'正在同步 —— {active_sync}{since_note}', 'cyan')}"
+            )
         output.info(f"  最近心跳: {state_data.get('last_heartbeat_at', '-')}")
         output.info(f"  最近扫描: {state_data.get('last_local_scan_at') or '-'}")
         output.info(f"  最近全量: {state_data.get('last_full_sync_at') or '-'}")
@@ -1627,6 +1970,8 @@ def status_daemon() -> int:
         pending = state_data.get("pending_repos") or []
         if pending:
             output.info(f"  防抖等待: {', '.join(pending)}")
+    elif running:
+        output.detail("  （守护进程刚启动，正在初始化首轮同步状态...）")
     else:
         output.detail("  （尚无守护进程运行记录；可执行 codesync daemon install 启用）")
 

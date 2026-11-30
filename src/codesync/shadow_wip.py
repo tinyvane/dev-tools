@@ -884,6 +884,7 @@ class ShadowRepoOutcome:
     cleared_remote_wip: bool = False
     dissolved_stale_draft: bool = False
     conflict: bool = False
+    yielded: bool = False
     oversized_count: int = 0
     detail: str = ""
 
@@ -1202,6 +1203,9 @@ def parallel_shadow_sync(
     lock = threading.Lock()
 
     def run_single(repo: Path) -> ShadowRepoOutcome:
+        from codesync import daemon as daemon_mod
+        if daemon_mod.should_abort_background_sync():
+            return ShadowRepoOutcome(repo=repo, ok=True, yielded=True)
         return sync_repo_shadow(
             repo,
             do_pull=do_pull,
@@ -1220,6 +1224,8 @@ def parallel_shadow_sync(
                 done += 1
                 idx = done
                 outcomes.append(res)
+            if res.yielded:
+                continue
             active_event = (
                 res.hydrated or res.published_wip or res.cleared_remote_wip
                 or res.dissolved_stale_draft or res.conflict or not res.ok

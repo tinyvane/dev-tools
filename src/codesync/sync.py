@@ -147,10 +147,27 @@ def run_sync(status_only: bool = False, net_workers: int | None = None,
 
     try:
         if not status_only and not daemon_mode:
-            from codesync.daemon import daemon_sync_mutex, is_daemon_running
+            from codesync.daemon import (
+                acquire_foreground_sync_lock,
+                is_daemon_running,
+                notify_foreground_sync_completed,
+            )
             if is_daemon_running()[0]:
-                with daemon_sync_mutex(timeout_sec=300.0):
-                    return _invoke()
+                try:
+                    with acquire_foreground_sync_lock(timeout_sec=300.0) as locked:
+                        if not locked:
+                            return 1
+                        rc = _invoke()
+                except KeyboardInterrupt:
+                    output.info("已取消同步。")
+                    return 130
+                if _command == "sync" and rc in {0, 2}:
+                    notify_foreground_sync_completed()
+                return rc
+            rc = _invoke()
+            if _command == "sync" and rc in {0, 2}:
+                notify_foreground_sync_completed()
+            return rc
         return _invoke()
     finally:
         try:
@@ -272,6 +289,16 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
     if not status_only and mux.enabled and _has_network_work(cfg):
         git_transport.prewarm_github_master(mux, timeout=proc.T_NET)
 
+    def _bg_aborted() -> bool:
+        if not daemon_mode:
+            return False
+        from codesync.daemon import should_abort_background_sync
+        return should_abort_background_sync()
+
+    _YIELD_RC = 75
+    if _bg_aborted():
+        return _YIELD_RC
+
     migrations: list[tuple[str, str]] = []
     blocked_publish_paths: set[Path] = set()
     remote_inventory: dict = {}
@@ -303,6 +330,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
     elif cfg.auto_clone is None and not status_only and not no_clone:
         output.detail("（未配置 [auto_clone]，其他机器新建的 repo 不会自动克隆到本机 —— `codesync init` 可补）")
 
+    if _bg_aborted():
+        return _YIELD_RC
+
     # 2b. Publish local orphans (dirs with no .git, or .git without origin, incl. empty dirs).
     if not status_only and not no_publish:
         from codesync import publish
@@ -310,6 +340,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             publish.publish_orphans(cfg, exclude_paths=blocked_publish_paths, quiet_confirm=True)
         else:
             publish.publish_orphans(cfg, exclude_paths=blocked_publish_paths)
+
+    if _bg_aborted():
+        return _YIELD_RC
 
     # 2c. Sync root-level loose files (Dropbox parity for files directly in code_root).
     if not status_only and not no_clone and cfg.auto_clone is not None:
@@ -320,6 +353,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             do_push=do_push,
             remote_ssh_url=remote_inventory.get("root_files_ssh_url"),
         )
+
+    if _bg_aborted():
+        return _YIELD_RC
 
     # 3. discover repos (AFTER publish, so freshly-published repos are included)
     toplevel = git_ops.find_repos(cfg.code_roots_expanded)
@@ -431,6 +467,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
     failed_push_repos: set[Path] = set()
     wip_synced_repos: set[Path] = set()
 
+    if _bg_aborted():
+        return _YIELD_RC
+
     if use_shadow_wip:
         from codesync import shadow_wip
         output.section(f"并发影子同步与分支对齐 (workers={resolved_net_workers})")
@@ -444,6 +483,8 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             rebase=pull_cfg.rebase,
             exclude_map=exclude_map,
         )
+        if _bg_aborted() or any(o.yielded for o in outcomes):
+            return _YIELD_RC
         for out_item in outcomes:
             if not out_item.ok:
                 if not no_pull:
@@ -480,6 +521,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             if committed:
                 output.detail(f"已 commit {len(committed)} 个 repo（将随 push 上传）")
 
+        if _bg_aborted():
+            return _YIELD_RC
+
         if not no_pull:
             output.section(f"并发 pull (workers={resolved_net_workers})")
             pull_summary = git_ops.parallel_op(
@@ -491,6 +535,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             git_ops.print_summary(pull_summary)
         else:
             output.detail("(跳过 pull)")
+
+        if _bg_aborted():
+            return _YIELD_RC
 
         failed_pull_repos = {
             result.repo for result in pull_summary.failed
@@ -506,6 +553,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             git_ops.update_submodules(
                 eligible_submodule_parents, max_workers=resolved_net_workers,
             )
+
+        if _bg_aborted():
+            return _YIELD_RC
 
         if do_push:
             eligible_push_repos = [
@@ -525,6 +575,9 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             failed_push_repos = {result.repo for result in push_summary.failed}
         else:
             output.detail("(--no-push：跳过推送)")
+
+    if _bg_aborted():
+        return _YIELD_RC
 
     # 6c. Highlight cross-machine renames picked up this run, so the changed repo
     #     name doesn't slip by unnoticed in the scroll-back.

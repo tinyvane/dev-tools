@@ -1019,9 +1019,15 @@ def _execute_pass(repos: list[Path], op: str, max_workers: int, label: str = "",
     results: list[OpResult] = []
     lock = threading.Lock()
 
+    def _worker(r: Path) -> OpResult:
+        from codesync import daemon as daemon_mod
+        if daemon_mod.should_abort_background_sync():
+            return OpResult(repo=r, ok=True, code=0, detail="已让出同步锁", skipped=True)
+        return _run_one(r, op, rebase=rebase)
+
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         futures = {
-            ex.submit(_run_one, r, op, rebase=rebase): r
+            ex.submit(_worker, r): r
             for r in repos
         }
         for fut in as_completed(futures):
@@ -1031,6 +1037,8 @@ def _execute_pass(repos: list[Path], op: str, max_workers: int, label: str = "",
                 idx = done
                 results.append(res)
             name = res.repo.name
+            if res.skipped and res.detail == "已让出同步锁":
+                continue
             if op == "push" and res.skipped and res.detail == "无待推送提交":
                 quiet_push_skips += 1
                 continue
@@ -1075,7 +1083,8 @@ def parallel_op(repos: list[Path], op: str, *, max_workers: int = 8,
     non_retryable = [r for r in failed if not r.retryable]
     retryable = [r for r in failed if r.retryable]
 
-    if retryable:
+    from codesync import daemon as daemon_mod
+    if retryable and not daemon_mod.should_abort_background_sync():
         retry_repos = [r.repo for r in retryable]
         output.detail(f"重试 {len(retry_repos)} 个失败的 {op}（串行，规避并发 SSH 限流）...")
         time.sleep(_RETRY_DELAY_SEC)

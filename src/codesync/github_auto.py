@@ -986,7 +986,10 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
         # Lazy import: fork_setup imports auth which is fine, but keeping it lazy
         # mirrors the rest of this module and avoids cycles if structure shifts.
         from codesync.fork_setup import add_upstream_for_fork
+        from codesync import daemon as daemon_mod
         for name in to_clone:
+            if daemon_mod.should_abort_background_sync():
+                break
             url = active_managed[name]
             dest = target / name
 

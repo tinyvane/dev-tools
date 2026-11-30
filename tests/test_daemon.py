@@ -1,6 +1,7 @@
 """Unit & integration tests for the cross-platform zero-sense daemon (`daemon.py`)."""
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -333,3 +334,124 @@ def test_output_handles_windowless_pythonw_none_streams(monkeypatch):
     out_mod.err("ok")
     # Re-importing output while sys.stdout is None must not raise AttributeError!
     importlib.reload(out_mod)
+
+
+def test_daemon_persists_pid_and_active_sync_before_first_full_sync_finishes(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    root = tmp_path / "SyncRepos"
+    repo = root / "proj"
+    (repo / ".git").mkdir(parents=True)
+    fake_cfg = cfg_mod.Config(
+        code_roots=[str(root)],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(root)),
+        submodules=cfg_mod.SubmodulesConfig(recurse=False),
+        daemon=cfg_mod.DaemonConfig(notifications=False),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
+    monkeypatch.setattr(daemon, "probe_remote_inventory", lambda owner: {})
+    monkeypatch.setattr(daemon, "is_daemon_running", lambda lock_path=None: (True, os.getpid()))
+
+    observed_during_sync: dict = {}
+
+    def fake_bg_sync(**kw):
+        observed_during_sync.update(daemon.load_daemon_state())
+        daemon.status_daemon()
+        return 0
+
+    monkeypatch.setattr(daemon.sync_mod, "run_sync", fake_bg_sync)
+    eng = daemon.DaemonEngine()
+    assert eng.step(now_mono=1.0, now_wall=100.0) == 0
+
+    assert observed_during_sync["pid"] == os.getpid()
+    assert observed_during_sync["active_sync"] == "守护进程启动首轮对齐"
+    out = capsys.readouterr().out
+    assert f"PID {os.getpid()}" in out
+    assert "正在同步 —— 守护进程启动首轮对齐" in out
+    assert "尚无守护进程运行记录" not in out
+    assert daemon.load_daemon_state()["active_sync"] is None
+
+
+def test_foreground_sync_preempts_background_daemon_and_avoids_duplicate_resync(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    import threading
+    import time
+    from codesync import shadow_wip, sync as sync_mod
+
+    root = tmp_path / "SyncRepos"
+    repos: list[Path] = []
+    for i in range(6):
+        r = root / f"repo-{i}"
+        (r / ".git").mkdir(parents=True)
+        repos.append(r)
+
+    fake_cfg = cfg_mod.Config(
+        code_roots=[str(root)],
+        auto_clone=cfg_mod.AutoCloneConfig(owner="me", target=str(root)),
+        submodules=cfg_mod.SubmodulesConfig(recurse=False),
+        daemon=cfg_mod.DaemonConfig(notifications=False),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: fake_cfg)
+    monkeypatch.setattr(daemon, "probe_remote_inventory", lambda owner: {})
+    monkeypatch.setattr(daemon, "is_daemon_running", lambda lock_path=None: (True, os.getpid()))
+
+    first_started = threading.Event()
+    bg_processed: list[str] = []
+    fg_ran: list[str] = []
+
+    def fake_sync_repo_shadow(repo: Path, **_kw):
+        bg_processed.append(repo.name)
+        first_started.set()
+        time.sleep(0.25)
+        return shadow_wip.ShadowRepoOutcome(repo=repo, ok=True)
+
+    monkeypatch.setattr(shadow_wip, "sync_repo_shadow", fake_sync_repo_shadow)
+
+    def fake_run_sync(*, daemon_mode: bool = False, **_kw) -> int:
+        if daemon_mode:
+            outcomes = shadow_wip.parallel_shadow_sync(
+                repos, set(repos), max_workers=1,
+            )
+            if any(o.yielded for o in outcomes) or daemon.should_abort_background_sync():
+                return daemon.DAEMON_YIELDED_RC
+            return 0
+        fg_ran.append("foreground")
+        return 0
+
+    monkeypatch.setattr(sync_mod, "_run_sync", fake_run_sync)
+
+    eng = daemon.DaemonEngine()
+    bg_thread = threading.Thread(target=lambda: eng.step(now_mono=1.0, now_wall=100.0))
+    bg_thread.start()
+    assert first_started.wait(timeout=3.0)
+
+    rc = sync_mod.run_sync()
+    bg_thread.join(timeout=3.0)
+
+    assert rc == 0
+    assert fg_ran == ["foreground"]
+    # Background aborted remaining queued repos instead of running all 6!
+    assert len(bg_processed) < len(repos)
+    out = capsys.readouterr().out
+    assert "正在通知后台让出同步锁并接管" in out
+    assert "已接管同步锁" in out
+
+    # Next daemon tick sees foreground completion and aligns baselines without re-running full sync!
+    bg_full_reruns: list[str] = []
+    monkeypatch.setattr(daemon.sync_mod, "run_sync", lambda **kw: bg_full_reruns.append("rerun") or 0)
+    assert eng.step(now_mono=16.0, now_wall=115.0) == 0
+    assert bg_full_reruns == []
+    assert daemon.load_daemon_state()["last_detail"] == "前台同步已完成，已对齐本地基线"
+
+
+def test_foreground_sync_lock_timeout_fails_closed(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setattr(daemon, "is_daemon_running", lambda lock_path=None: (True, 99999))
+    with daemon.daemon_sync_mutex(timeout_sec=1.0) as held:
+        assert held is True
+        with daemon.acquire_foreground_sync_lock(timeout_sec=0.5) as fg_locked:
+            assert fg_locked is False
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "等待后台守护进程释放同步锁超时" in combined
+    assert not daemon._daemon_yield_file().exists()

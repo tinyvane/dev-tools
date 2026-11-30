@@ -245,3 +245,32 @@ def test_default_excludes_without_gitignore_and_oversize_and_skip_wip(
         assert not (home / ".env").exists()
         assert not (home / "node_modules").exists()
         assert not (home / "huge.bin").exists()
+
+
+def test_find_empty_subdirs_prunes_wholly_ignored_trees(tmp_path, monkeypatch):
+    import os as _os
+    import subprocess as _sp
+    from codesync import shadow_wip as sw
+
+    repo = tmp_path / "proj"
+    (repo / "src" / "emptyA").mkdir(parents=True)
+    (repo / "src" / "a.txt").write_text("x\n", encoding="utf-8")
+    (repo / ".runtime" / "lib" / "emptyB").mkdir(parents=True)
+    (repo / ".runtime" / "lib" / "f.py").write_text("x\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".runtime/\n", encoding="utf-8")
+    _sp.run(["git", "init", "-q", str(repo)], check=True)
+
+    walked: list[str] = []
+    real_walk = _os.walk
+
+    def spy_walk(top, *a, **kw):
+        for dirpath, dirnames, filenames in real_walk(top, *a, **kw):
+            walked.append(Path(dirpath).relative_to(repo).as_posix())
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(sw.os, "walk", spy_walk)
+    result = sw._find_empty_subdirs(repo, None)
+
+    assert "src/emptyA" in result
+    assert not any(r.startswith(".runtime") for r in result)
+    assert not any(w.startswith(".runtime") for w in walked)

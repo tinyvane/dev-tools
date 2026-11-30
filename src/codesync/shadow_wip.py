@@ -357,8 +357,34 @@ def compute_fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _wholly_ignored_dirs(repo: Path, excludes_file: Path | None) -> set[str]:
+    """Repo-relative POSIX paths of directories git ignores as a whole.
+
+    `git ls-files -o -i --directory` reports an ignored directory by name and
+    does not descend into it, so this stays fast even when `.runtime/`, data
+    dumps or virtualenvs hold hundreds of thousands of files.
+    """
+    cmd = ["git", "-C", str(repo)]
+    if excludes_file is not None:
+        cmd += ["-c", f"core.excludesFile={excludes_file}"]
+    cmd += ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]
+    r = proc.run(cmd, timeout=proc.T_LOCAL)
+    if r.returncode != 0:
+        return set()
+    return {
+        item.rstrip("/")
+        for item in (r.stdout or "").split("\0")
+        if item.endswith("/")
+    }
+
+
 def _find_empty_subdirs(repo: Path, excludes_file: Path | None) -> tuple[str, ...]:
     candidates: list[str] = []
+    # Prune wholly ignored trees: any empty dir inside them is ignored too and
+    # would be dropped by the check-ignore pass below anyway. Walking them used
+    # to lstat every directory of e.g. bundled Python runtimes, which took over
+    # an hour per repo on a slow external disk and stalled the whole daemon.
+    ignored_trees = _wholly_ignored_dirs(repo, excludes_file)
     for dirpath, dirnames, filenames in os.walk(repo):
         p = Path(dirpath)
         if p != repo and (p / ".git").exists():
@@ -369,6 +395,8 @@ def _find_empty_subdirs(repo: Path, excludes_file: Path | None) -> tuple[str, ..
             if d in _EMPTY_SCAN_SKIP_DIRS:
                 continue
             child = p / d
+            if ignored_trees and child.relative_to(repo).as_posix() in ignored_trees:
+                continue
             try:
                 st = child.lstat()
             except OSError:
@@ -529,7 +557,9 @@ def inspect_worktree(
         ]
         add_res = proc.run(add_cmd, timeout=proc.T_LOCAL, env=env)
         if add_res.returncode != 0:
-            return WorktreeInspection(ok=False, error="临时索引 git add 失败")
+            detail = ((add_res.stderr or add_res.stdout or "").strip().splitlines() or [""])[-1][:200]
+            suffix = f"：{detail}" if detail else ""
+            return WorktreeInspection(ok=False, error=f"临时索引 git add 失败{suffix}")
 
         # Unstage nested embedded repos & dirty submodule gitlinks in temp index.
         nested_to_reset = set(exclude_nested or set())

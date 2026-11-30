@@ -1144,6 +1144,9 @@ argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让�
   `scandir` 每个 root，`ROOT_PROBE_TIMEOUT_SEC`（20s）内不返回就进入 `waiting`。原因：macOS TCC
   对外接卷/受保护目录的首次访问会让 `opendir` 阻塞到用户点击弹窗；死网络盘同理。主循环必须始终能
   响应 `daemon.stop`。仍阻塞的探测线程不得重复派生（`root_probe_done` 未 set 时复用）。
+- `shadow_wip._find_empty_subdirs` 必须先经 `_wholly_ignored_dirs`（`git ls-files -o -i --directory`）
+  剪掉整体被忽略的目录再 `os.walk`（v2.40.6）。不要退回只靠 `_EMPTY_SCAN_SKIP_DIRS` 名单：仓库里的
+  `.runtime/`、数据目录等名字无法枚举，在慢盘上会把单仓扫描拖到小时级并阻塞整轮同步。
 
 
 ## 测试

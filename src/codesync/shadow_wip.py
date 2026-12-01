@@ -312,6 +312,14 @@ class WipSnapshot:
             self.base_head, self.worktree_tree, self.index_tree, self.empty_dirs,
         )
 
+    def carries_no_file_changes(self, head_tree_oid: str) -> bool:
+        """True for a legacy (<= v2.40.6) snapshot that only recorded empty dirs."""
+        return (
+            bool(head_tree_oid)
+            and self.worktree_tree == head_tree_oid
+            and self.index_tree == head_tree_oid
+        )
+
 
 @dataclass
 class WorktreeInspection:
@@ -327,12 +335,19 @@ class WorktreeInspection:
 
     @property
     def is_clean(self) -> bool:
+        """True when no file content differs from `HEAD` (v2.40.7).
+
+        Empty subdirectories alone never make a worktree dirty: they carry no
+        content, Git itself ignores them, and counting them caused cross-machine
+        churn (empty-dir-only drafts published, hydrated and deleted every cycle)
+        and false `wip-conflict`s that blocked real remote drafts from landing.
+        Empty dirs still ride along inside a draft that has real file changes.
+        """
         if not self.ok:
             return False
         return (
             self.worktree_tree_oid == self.head_tree_oid
             and self.index_tree_oid == self.head_tree_oid
-            and not self.empty_dirs
         )
 
     @property
@@ -1058,6 +1073,15 @@ def sync_repo_shadow(
     rem_wip_ref = local_remote_wip_ref(branch)
     remote_wip = read_wip_commit(repo, rem_wip_ref)
     should_delete_remote_wip = False
+    if (
+        remote_wip is not None
+        and remote_wip.base_head == insp.head_oid
+        and remote_wip.carries_no_file_changes(insp.head_tree_oid)
+    ):
+        # Legacy empty-dir-only draft (<= v2.40.6): nothing to hydrate and nothing
+        # to conflict with. Clean machines retire it; dirty ones overwrite it.
+        remote_wip = None
+        should_delete_remote_wip = True
 
     if not do_pull and do_push and pushable and remote_wip is not None and not is_clean:
         known_oids = {

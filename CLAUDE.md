@@ -1147,6 +1147,11 @@ argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让�
 - `shadow_wip._find_empty_subdirs` 必须先经 `_wholly_ignored_dirs`（`git ls-files -o -i --directory`）
   剪掉整体被忽略的目录再 `os.walk`（v2.40.6）。不要退回只靠 `_EMPTY_SCAN_SKIP_DIRS` 名单：仓库里的
   `.runtime/`、数据目录等名字无法枚举，在慢盘上会把单仓扫描拖到小时级并阻塞整轮同步。
+- **空目录不构成脏状态（v2.40.7）**：`WorktreeInspection.is_clean` 只比较 worktree/index tree 与
+  `HEAD^{tree}`，**不看 `empty_dirs`**。空目录只作为真实草稿的附属元数据同步。别把 `not self.empty_dirs`
+  加回去 —— 它会让散落空目录变成“未同步本地修改”，把其他机器的真实草稿判成 `wip-conflict` 挡住，
+  并造成纯空目录草稿在多机间每轮发布/铺回/清理的抖动。`sync_repo_shadow` 遇到同基线且
+  `carries_no_file_changes` 的旧版远端快照，按 `remote_wip=None` 处理并在本机干净时删除远端 ref。
 
 
 ## 测试

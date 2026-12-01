@@ -274,3 +274,57 @@ def test_find_empty_subdirs_prunes_wholly_ignored_trees(tmp_path, monkeypatch):
     assert "src/emptyA" in result
     assert not any(r.startswith(".runtime") for r in result)
     assert not any(w.startswith(".runtime") for w in walked)
+
+
+def test_empty_dir_only_worktree_is_clean_and_never_published(tmp_path: Path, monkeypatch):
+    bare, office, _home, office_cfg, _home_cfg = _setup_two_machines(tmp_path)
+
+    (office / "assets" / "images").mkdir(parents=True)
+    with _as_machine(monkeypatch, office_cfg, "office-pc"):
+        insp = shadow_wip.inspect_worktree(office, report_issues=False)
+        assert insp.empty_dirs == ("assets/images",)
+        assert insp.is_clean
+        out = shadow_wip.sync_repo_shadow(office)
+        assert out.ok and not out.published_wip and not out.conflict
+    assert _git(bare, "for-each-ref", "refs/codesync/").strip() == ""
+    assert (office / "assets" / "images").is_dir()
+
+
+def test_local_empty_dir_does_not_block_remote_draft_or_raise_conflict(
+    tmp_path: Path, monkeypatch,
+):
+    """Regression: a stray empty dir used to be an 'unsynced local edit' -> wip-conflict."""
+    bare, office, home, office_cfg, home_cfg = _setup_two_machines(tmp_path)
+
+    (office / "edited.py").write_text("office-draft\n", encoding="utf-8")
+    with _as_machine(monkeypatch, office_cfg, "office-pc"):
+        assert shadow_wip.sync_repo_shadow(office).published_wip
+
+    (home / "theme" / "assets" / "images").mkdir(parents=True)
+    with _as_machine(monkeypatch, home_cfg, "home-mac"):
+        out = shadow_wip.sync_repo_shadow(home)
+        assert out.ok and out.hydrated and not out.conflict
+        assert (home / "edited.py").read_text(encoding="utf-8") == "office-draft\n"
+        assert (home / "theme" / "assets" / "images").is_dir()
+    assert _git(bare, "for-each-ref", "refs/codesync/wip-conflict/").strip() == ""
+
+
+def test_legacy_empty_dir_only_remote_snapshot_is_retired_not_hydrated(
+    tmp_path: Path, monkeypatch,
+):
+    bare, office, home, office_cfg, home_cfg = _setup_two_machines(tmp_path)
+
+    # Forge what <= v2.40.6 published for an empty-dir-only worktree.
+    (office / "pyEverything3-temp").mkdir()
+    with _as_machine(monkeypatch, office_cfg, "office-pc"):
+        insp = shadow_wip.inspect_worktree(office, report_issues=False)
+        snap = shadow_wip.create_wip_commit(office, insp)
+        assert snap is not None
+        _git(office, "push", "-q", "origin", f"+{snap.oid}:{shadow_wip.remote_wip_ref('main')}")
+    assert _git(bare, "for-each-ref", "refs/codesync/wip/").strip() != ""
+
+    with _as_machine(monkeypatch, home_cfg, "home-mac"):
+        out = shadow_wip.sync_repo_shadow(home)
+        assert out.ok and not out.hydrated and not out.conflict and out.cleared_remote_wip
+        assert not (home / "pyEverything3-temp").exists()
+    assert _git(bare, "for-each-ref", "refs/codesync/wip/").strip() == ""

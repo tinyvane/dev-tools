@@ -1158,6 +1158,10 @@ argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让�
   `carries_no_file_changes` 的旧版远端快照，按 `remote_wip=None` 处理并在本机干净时删除远端 ref。
 
 
+### 并发登记（2.42.2）
+
+After an uncertain private manifest push, re-read the private namespace without repeating the write. Confirm every proposed entry against the registered project, folder, branch, anchor and reciprocal link before acknowledging any of them. Use the actual remote commit IDs. A failed identity or visibility check must never enter this recovery path.
+
 ### 目录不可用和主目录占用（2.42.1）
 
 - A missing directory entry and an inaccessible marker are different. Probe metadata with stat before the background scan. On a filesystem error keep the process alive, report a failed cycle and retry through the regular mutex. Do not infer absence from a failed scan.

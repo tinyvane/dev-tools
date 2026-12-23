@@ -175,3 +175,95 @@ def test_branch_in_use_in_primary_waits_but_does_not_block_sibling(tmp_path):
         assert not followups.drain() and (b / "work").read_text() == "keep"
     finally:
         followups.clear()
+
+
+def test_concurrent_registration_adopts_verified_remote_object(tmp_path, monkeypatch):
+    bare, a, b, _, _ = _setup_two_machines(tmp_path)
+    first, second = a.parent / "proj-other", b.parent / "proj-other"
+    for p, folder in [(a, first), (b, second)]:
+        _git(p, "worktree", "add", "-b", "topic", str(folder))
+    (second / "untracked").write_text("keep")
+    route = wip_store.Route(str(bare))
+    original = wip_store.Route.create_refs
+    attempted = []
+
+    def publish(self, repo, entries):
+        if repo == b:
+            attempted.extend(entries.values())
+            with monkeypatch.context() as dates:
+                dates.setenv("GIT_AUTHOR_DATE", "2001-01-02T00:00:00Z")
+                dates.setenv("GIT_COMMITTER_DATE", "2001-01-02T00:00:00Z")
+                linked.reconcile(a, cfg(a), route, [first])
+        return original(self, repo, entries)
+
+    monkeypatch.setattr(wip_store.Route, "create_refs", publish)
+    assert linked.reconcile(b, cfg(b), route, [second]) == []
+    assert len(attempted) == 1
+    remote = linked._refs(bare, linked.PREFIX)
+    assert len(remote) == 1 and attempted[0] not in remote.values()
+    assert linked._refs(b, linked.CACHE) == linked._refs(b, linked.SEEN) == remote
+    assert (second / "untracked").read_text() == "keep"
+
+
+@pytest.mark.parametrize("scenario", [
+    "reply-lost", "missing", "partial", "different", "read-error", "unverified",
+    "changed-prior", "bad-link", "changed-origin",
+])
+def test_no_replay_and_no_partial_acknowledgement(tmp_path, monkeypatch, scenario):
+    bare, a, b, _, _ = _setup_two_machines(tmp_path)
+    route = wip_store.Route(str(bare))
+    folders = [a.parent / ("proj-" + name) for name in ("original", "new", "third")]
+    for i, folder in enumerate(folders):
+        _git(a, "worktree", "add", "-b", "feature/" + str(i), str(folder))
+    linked.reconcile(a, cfg(a), route, folders[:1])
+    prior = linked._refs(a, linked.SEEN)
+    assert len(prior) == 1
+    (folders[1] / "local").write_text("intact")
+    original = wip_store.Route.create_refs
+    pushed = []
+    reads = []
+    fetch = wip_store.Route.fetch
+    matches = linked._matches
+
+    def publish(self, repo, entries):
+        pushed.append(1)
+        if scenario == "unverified":
+            raise wip_store.Unavailable("identity unknown")
+        batch = dict(entries)
+        if scenario == "partial":
+            batch.pop(next(iter(batch)))
+        if scenario == "different":
+            key, oid = next(iter(batch.items()))
+            old = linked.Entry.load(repo, oid)
+            batch[key] = linked.Entry(old.project, old.primary, old.folder, "other", old.anchor).store(repo)
+        if scenario != "missing":
+            original(self, repo, batch)
+        if scenario == "changed-prior":
+            _git(bare, "update-ref", linked.PREFIX + next(iter(prior)), next(iter(batch.values())))
+        raise wip_store.RegistrationUnconfirmed("unknown result")
+
+    def refresh(self, repo, *refs):
+        if pushed:
+            reads.append(1)
+            if scenario == "read-error":
+                raise wip_store.Unavailable("read failed")
+        return fetch(self, repo, *refs)
+
+    monkeypatch.setattr(wip_store.Route, "fetch", refresh)
+    monkeypatch.setattr(wip_store.Route, "create_refs", publish)
+    if scenario == "bad-link":
+        monkeypatch.setattr(linked, "_matches", lambda *args: not pushed and matches(*args))
+    if scenario == "changed-origin":
+        monkeypatch.setattr(wip_store.Route, "matches_source", lambda self, repo: not pushed)
+    if scenario == "reply-lost":
+        assert linked.reconcile(a, cfg(a), route, folders) == []
+        assert len(linked._refs(a, linked.SEEN)) == 3
+        assert linked._refs(a, linked.SEEN) == linked._refs(bare, linked.PREFIX)
+    else:
+        with pytest.raises((linked.Blocked, wip_store.Unavailable)):
+            linked.reconcile(a, cfg(a), route, folders)
+        assert linked._refs(a, linked.SEEN) == prior
+    assert len(pushed) == 1
+    assert len(reads) == (0 if scenario in {"unverified", "changed-origin"} else 1)
+    assert (folders[1] / "local").read_text() == "intact"
+    assert not _git(a, "status", "--porcelain")

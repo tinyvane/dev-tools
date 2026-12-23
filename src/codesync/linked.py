@@ -202,10 +202,31 @@ def reconcile(repo: Path, cfg: config.Config, route: wip_store.Route,
         if additions:
             if len(entries) > _MAX:
                 raise Blocked("工作树登记数量超限")
-            route.create_refs(repo, {PREFIX + key: oid for key, oid in additions.items()})
-            for key, oid in additions.items():
-                _git(repo, "update-ref", CACHE + key, oid, "0" * 40)
-            cache.update(additions)
+            try:
+                route.create_refs(repo, {PREFIX + key: oid for key, oid in additions.items()})
+            except wip_store.RegistrationUnconfirmed:
+                # Concurrent initial scans can publish the same manifest with
+                # different commit dates. Also handle an interrupted reply.
+                # Never replay the write or trust the rejected local object.
+                if not route.matches_source(repo):
+                    raise
+                route.fetch(repo, f"+{route.ref(PREFIX)}*:{CACHE}*")
+                fresh = _refs(repo, CACHE)
+                if any(fresh.get(key) != oid for key, oid in cache.items()):
+                    raise Blocked("既有工作树登记发生变化，保留现场") from None
+                for key in additions:
+                    oid = fresh.get(key)
+                    if not oid:
+                        raise
+                    remote = Entry.load(repo, oid)
+                    remote.validate(repo, route, cfg)
+                    if remote != entries[key] or not _matches(repo, repo.parent / remote.folder, remote):
+                        raise Blocked("并发登记的工作树与本地不符，保留现场") from None
+                cache = fresh
+            else:
+                for key, oid in additions.items():
+                    _git(repo, "update-ref", CACHE + key, oid, "0" * 40)
+                cache.update(additions)
         created = []
         for key, entry in entries.items():
             folder = repo.parent / entry.folder

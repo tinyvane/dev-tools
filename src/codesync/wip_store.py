@@ -40,6 +40,10 @@ class Unavailable(Exception):
     """Do not fall back to origin when visibility or identity is uncertain."""
 
 
+class RegistrationUnconfirmed(Unavailable):
+    """A private manifest push was attempted but the acknowledgement is uncertain."""
+
+
 @dataclass(frozen=True)
 class Project:
     number: int
@@ -177,7 +181,7 @@ class Route:
             timeout=proc.T_NET_LONG,
         )
         if res.returncode:
-            raise Unavailable("私有工作树登记未确认，需要重新比对")
+            raise RegistrationUnconfirmed("私有工作树登记未确认，需要重新比对")
 
     @property
     def separate(self) -> bool:

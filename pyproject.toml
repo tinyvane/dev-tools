@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codesync"
-version = "2.41.0"
+version = "2.42.0"
 description = "Personal multi-machine Git repository synchronization tool."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,6 +23,7 @@ classifiers = [
 dependencies = []  # stdlib only — gita was dropped in v2.2.0
 
 [project.optional-dependencies]
+sessions = ["psutil>=7.1"]
 dev = ["pytest>=7", "ruff==0.15.18"]
 
 [project.scripts]

@@ -481,6 +481,10 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             do_pull=not no_pull,
             do_push=do_push,
             rebase=pull_cfg.rebase,
+            **({"link_config": cfg} if (
+                cfg.daemon and cfg.daemon.continuous and cfg.daemon.linked_worktrees
+                and not no_clone and not no_pull and do_push and daemon_mode
+            ) else {}),
             exclude_map=exclude_map,
         )
         if _bg_aborted() or any(o.yielded for o in outcomes):

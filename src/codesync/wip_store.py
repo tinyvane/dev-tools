@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import threading
+import time
 from urllib.parse import unquote, urlsplit
 import uuid
 
@@ -143,6 +145,39 @@ class Route:
     url: str
     target: Project | None = None
     source_id: int | None = None
+    source_name: str = ""
+
+    @property
+    def project_key(self) -> str:
+        """Bind receipts to immutable source identity without exposing a URL."""
+        number = self.source_id or (self.target.number if self.target else None)
+        value = f"github:{number}" if number else f"local:{self.url}"
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    def matches_source(self, repo: Path) -> bool:
+        result = proc.run(["git", "-C", str(repo), "remote", "get-url", "origin"], timeout=proc.T_QUICK)
+        if result.returncode:
+            return False
+        origin = result.stdout.strip()
+        if not self.target:
+            return _local(origin) and origin == self.url
+        owner = self.source_name if self.separate else self.target.full_name
+        return bool(owner) and _name(origin) == owner.casefold()
+
+    def create_refs(self, repo: Path, entries: dict[str, str]) -> None:
+        """Atomic, create-only private layout publication with empty leases."""
+        git, name = self._remote(repo, write=True)
+        if not entries or any(not re.fullmatch(r"refs/codesync/linked-v1/[a-f0-9]{64}", ref)
+                              or not re.fullmatch("[a-f0-9]{40}", oid) for ref, oid in entries.items()):
+            raise Unavailable("工作树登记范围无效")
+        res = proc.run(
+            [*git, "push", "--atomic", "--quiet", "--no-follow-tags", "--recurse-submodules=no",
+             *(f"--force-with-lease={self.ref(ref)}:" for ref in entries), name,
+             *(f"{oid}:{self.ref(ref)}" for ref, oid in entries.items())],
+            timeout=proc.T_NET_LONG,
+        )
+        if res.returncode:
+            raise Unavailable("私有工作树登记未确认，需要重新比对")
 
     @property
     def separate(self) -> bool:
@@ -183,24 +218,60 @@ class Route:
 
     def fetch(self, repo: Path, *refspecs: str) -> None:
         git, name = self._remote(repo, write=False)
-        res = proc.run(
-            [*git, "fetch", "--quiet", "--prune", "--no-tags", "--no-recurse-submodules",
-             "--no-write-fetch-head", name, *refspecs],
-            timeout=proc.T_NET_LONG,
-        )
-        if res.returncode:
-            raise Unavailable("私有草稿拉取失败，保留本地内容，不会回退到公开仓库")
+        for attempt in range(2):
+            res = proc.run(
+                [*git, "fetch", "--quiet", "--prune", "--no-tags", "--no-recurse-submodules",
+                 "--no-write-fetch-head", name, *refspecs],
+                timeout=proc.T_NET_LONG,
+            )
+            if not res.returncode:
+                return
+            # Only reads are retryable. Never replay a push with an uncertain
+            # outcome. A missing permission or bad URL needs intervention.
+            error = (res.stderr or "").casefold()
+            if attempt or any(t in error for t in (
+                "authentication failed", "permission denied", "repository not found",
+                "host key verification failed", "could not read username", "403", "401",
+            )):
+                break
+            time.sleep(0.5)
+        raise Unavailable("私有草稿拉取失败，保留本地内容，不会回退到公开仓库")
+
+    def retirement(self, oid: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{40}", oid):
+            raise Unavailable("已归档的私有草稿标识无效")
+        return self.ref("refs/codesync/retired/" + oid)
+
+    def retired(self, repo: Path, oid: str) -> bool:
+        """Absence alone is never authorization to remove another copy."""
+        marker = self.retirement(oid)
+        git, name = self._remote(repo, write=False)
+        result = proc.run([*git, "ls-remote", "--refs", name, marker], timeout=proc.T_NET)
+        if result.returncode:
+            raise Unavailable("无法核实旧草稿的私有归档，保留本机内容")
+        return result.stdout.strip() == oid + "\t" + marker
 
     def push(self, repo: Path, ref: str, oid: str, *, expected: str) -> None:
         remote_ref = self.ref(ref)
         git, name = self._remote(repo, write=True)
+        leases = [f"--force-with-lease={remote_ref}:{expected}"]
+        changes = [f"{oid}:{remote_ref}"]
+        if not oid and ref.startswith("refs/codesync/wip/"):
+            # Move a known draft into a recoverable private archive in the
+            # *same* transaction. Never accept a partial archive or deletion.
+            archive = self.retirement(expected)
+            leases.extend(["--atomic", f"--force-with-lease={archive}:"])
+            changes.append(f"{expected}:{archive}")
         res = proc.run(
             [*git, "push", "--quiet", "--no-follow-tags", "--recurse-submodules=no",
-             f"--force-with-lease={remote_ref}:{expected}", name, f"{oid}:{remote_ref}"],
-            timeout=proc.T_NET_LONG,
+             *leases, name, *changes], timeout=proc.T_NET_LONG,
         )
         if res.returncode:
             raise Unavailable("私有草稿写入失败或远端已变化，未覆盖本地工作，请重试同步")
+
+
+def source_key(origin: str) -> str:
+    return hashlib.sha256(origin.encode()).hexdigest()
 
 
 class Inventory:
@@ -234,4 +305,4 @@ class Inventory:
         if not store or not store.private or store.fork:
             raise Unavailable(f"公开项目需要账号下独立的私有仓库 {VAULT}，草稿保留在本机")
         protocol = "https://github.com/" if origin.lower().startswith("https:") else "git@github.com:"
-        return Route(protocol + store.full_name + ".git", store, project.number)
+        return Route(protocol + store.full_name + ".git", store, project.number, project.full_name)

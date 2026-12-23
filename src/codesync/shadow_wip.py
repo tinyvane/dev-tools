@@ -34,9 +34,10 @@ import os
 import re
 import shutil
 import socket
-import stat
 import tempfile
 import time
+import threading
+from functools import wraps
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -259,7 +260,7 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
 
 
 def _valid_rel_posix_path(rel: str) -> bool:
-    if not rel or "\\" in rel or "\x00" in rel or rel.startswith("/"):
+    if not rel or any(p.casefold() == ".git" for p in rel.split("/")) or "\\" in rel or "\x00" in rel or rel.startswith("/"):
         return False
     if ":" in rel.split("/", 1)[0]:
         return False
@@ -451,11 +452,83 @@ def _find_empty_subdirs(repo: Path, excludes_file: Path | None) -> tuple[str, ..
     return tuple(sorted(c for c in candidates if c not in ignored))
 
 
+def _portable_file_modes(
+    repo: Path, branch: str, head: str, index: str, files: str,
+    env: dict[str, str], received: WipSnapshot | None,
+) -> str:
+    """Retain POSIX execute bits in a private index on core.fileMode=false.
+
+    Git normally infers unstaged modes from the index. On a filesystem that
+    cannot represent them, a received +x (especially on an untracked file)
+    would be silently published as -x. Honor explicit changes to index modes,
+    deletions, ignores and file type changes. Never copy a previous blob.
+    """
+    if received is None:
+        entry = load_wip_state()["Entries"].get(_ledger_key(repo, branch), {})
+        previous = entry.get("last_applied_wip_oid")
+        if not previous or entry.get("base_head_oid") != head:
+            return files
+    git = ["git", "-C", str(repo)]
+    mode = proc.run([*git, "config", "--bool", "--get", "core.filemode"], timeout=proc.T_QUICK)
+    if mode.returncode == 1 or (not mode.returncode and mode.stdout.strip() == "true"):
+        return files
+    if mode.returncode or mode.stdout.strip() != "false":
+        return ""
+    if received is None:
+        received = read_wip_commit(repo, previous)
+    if not received or (received.branch, received.base_head) != (branch, head):
+        return files
+    if files == received.worktree_tree:
+        return files
+
+    def modes(old: str, new: str) -> dict[str, tuple[str, str]] | None:
+        if old == new:
+            return {}
+        result = proc.run(
+            [*git, "diff-tree", "--raw", "--no-renames", "-r", "-z", old, new],
+            timeout=proc.T_LOCAL, env=env,
+        )
+        if result.returncode or "\ufffd" in result.stdout:
+            return None
+        rows = result.stdout.split("\0")
+        changes = {}
+        for i in range(0, len(rows) - 1, 2):
+            fields = rows[i].split()
+            if len(fields) != 5 or not fields[0].startswith(":") or not rows[i + 1]:
+                return None
+            before, after = fields[0][1:], fields[1]
+            if before != after:
+                changes[rows[i + 1]] = (before, after)
+        return changes
+
+    changes = modes(received.worktree_tree, files)
+    if changes is None:
+        return ""
+    regular = {"100644", "100755"}
+    selected = {name: old for name, (old, new) in changes.items() if {old, new} == regular}
+    if not selected:
+        return files
+    staged = modes(received.index_tree, index)
+    if staged is None:
+        return ""
+    for name, desired in selected.items():
+        if name in staged:
+            continue
+        flag = "+x" if desired == "100755" else "-x"
+        res = proc.run([*git, "update-index", "--chmod=" + flag, "--", name],
+                       timeout=proc.T_LOCAL, env=env)
+        if res.returncode:
+            return ""
+    result = proc.run([*git, "write-tree"], timeout=proc.T_LOCAL, env=env)
+    return result.stdout.strip() if not result.returncode else ""
+
+
 def inspect_worktree(
     repo: Path,
     *,
     exclude_nested: set[str] | None = None,
     report_issues: bool = True,
+    received: WipSnapshot | None = None,
 ) -> WorktreeInspection:
     """Inspect working tree + index into tree OIDs without mutating `.git/index`."""
     if git_ops.in_progress_operation(repo) is not None:
@@ -596,6 +669,11 @@ def inspect_worktree(
         if wt_all.returncode != 0:
             return WorktreeInspection(ok=False, error="git write-tree (worktree) 失败")
         worktree_tree_oid = (wt_all.stdout or "").strip()
+        worktree_tree_oid = _portable_file_modes(
+            repo, branch, head_oid, index_tree_oid, worktree_tree_oid, env, received,
+        )
+        if not worktree_tree_oid:
+            return WorktreeInspection(ok=False, error="无法核实跨平台文件执行权限")
         empty_dirs = _find_empty_subdirs(repo, excludes_file)
 
     return WorktreeInspection(
@@ -658,8 +736,9 @@ def create_wip_commit(
                     timeout=proc.T_QUICK,
                 )
             cand_idx = (idx_res.stdout or "").strip()
-            if idx_res.returncode == 0 and len(cand_idx) == 40:
-                index_parent_oid = cand_idx
+            if idx_res.returncode or len(cand_idx) != 40:
+                return None
+            index_parent_oid = cand_idx
 
         msg_file = Path(tmp) / "COMMIT_MSG"
         msg_file.write_text(msg, encoding="utf-8")
@@ -738,7 +817,8 @@ def read_wip_commit(repo: Path, ref_or_oid: str) -> WipSnapshot | None:
     index_tree = str(meta.get("index_tree") or worktree_tree)
     base_head = str(meta.get("base_head") or "")
     branch = str(meta.get("branch") or "")
-    if len(worktree_tree) != 40 or len(index_tree) != 40:
+    if (worktree_tree != tree_oid or not re.fullmatch("[0-9a-f]{40}", index_tree)
+            or (base_head and not re.fullmatch("[0-9a-f]{40}", base_head))):
         return None
     return WipSnapshot(
         oid=oid,
@@ -752,144 +832,124 @@ def read_wip_commit(repo: Path, ref_or_oid: str) -> WipSnapshot | None:
     )
 
 
-def _tree_paths(repo: Path, tree_oid: str) -> set[str] | None:
-    if not tree_oid or tree_oid == "4b825dc642cb6eb9a060e54bf8d69288fbee4904":
-        return set()
-    r = proc.run(
-        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "-z", tree_oid],
-        timeout=proc.T_LOCAL,
-    )
-    if r.returncode != 0:
-        return None
-    return {p for p in (r.stdout or "").split("\0") if p}
-
-
-def _save_local_backup_ref(repo: Path, wip_oid: str) -> None:
+def _save_local_backup_ref(repo: Path, wip_oid: str) -> bool:
     if not wip_oid:
-        return
+        return False
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    ref = f"{LOCAL_BACKUP_PREFIX}{stamp}-{wip_oid[:8]}"
-    proc.run(["git", "-C", str(repo), "update-ref", ref, wip_oid], timeout=proc.T_QUICK)
+    ref = f"{LOCAL_BACKUP_PREFIX}{stamp}-{wip_oid}"
+    return not proc.run(["git", "-C", str(repo), "update-ref", ref, wip_oid], timeout=proc.T_QUICK).returncode
 
 
-def _unlink_safe(path: Path, stop_at: Path) -> None:
+def _same_content(a: WorktreeInspection, b: WorktreeInspection) -> bool:
+    # A newly created empty directory does not change the user's files.
+    return (a.ok and b.ok and a.branch == b.branch and a.head_oid == b.head_oid
+            and a.worktree_tree_oid == b.worktree_tree_oid and a.index_tree_oid == b.index_tree_oid)
+
+
+def _replace_snapshot(
+    repo: Path, before: WorktreeInspection, worktree: str, index: str,
+    *, previous: WipSnapshot | None, exclude_nested: set[str] | None,
+) -> tuple[bool, str]:
+    """Apply only a two-tree delta. Never force checkout an entire directory.
+
+    The real index lock protects staging while Git verifies the old files and
+    replaces changed paths. An ignored/untracked collision must stop the swap.
+    Prepare both temporary indexes before touching a single tracked file.
+    """
+    git_dir = _resolve_git_dir(repo)
+    changed = "工作区或暂存区在传输期间变化，保留现场"
+    if not git_dir or not before.ok or before.oversized:
+        return False, changed
+    if not before.is_clean:
+        if not (previous and previous.base_head == before.head_oid
+                and previous.index_tree == before.index_tree_oid
+                and previous.worktree_tree == before.worktree_tree_oid
+                and _save_local_backup_ref(repo, previous.oid)):
+            return False, "无法确认并备份上次草稿，保留现场"
+
+    def run(tmp: Path, *args: str) -> bool:
+        result = proc.run(
+            ["git", "-C", str(repo), *args], timeout=proc.T_LOCAL,
+            env={**os.environ, "GIT_INDEX_FILE": str(tmp.resolve())},
+        )
+        return result.returncode == 0
+
+    lock = git_dir / "index.lock"
     try:
-        if path.is_symlink() or path.is_file():
+        with tempfile.TemporaryDirectory(prefix="codesync-swap-", dir=git_dir) as tmp:
+            files, staged = Path(tmp) / "files", Path(tmp) / "staged"
+            if not run(staged, "read-tree", index) or not run(files, "read-tree", before.worktree_tree_oid):
+                return False, "无法验证快照索引"
+            if not run(files, "update-index", "--really-refresh", "-q"):
+                return False, changed
+            current = inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)
+            if not _same_content(current, before) or current.oversized:
+                return False, changed
+            # Use Git's normal lock convention, including for linked worktrees.
+            out = lock.open("xb")
+            installed = False
             try:
-                path.unlink()
-            except PermissionError:
-                os.chmod(path, stat.S_IWRITE)
-                path.unlink()
-    except FileNotFoundError:
-        pass
+                with out:
+                    with staged.open("rb") as src:
+                        shutil.copyfileobj(src, out)
+                if (_current_branch(repo) != before.branch or (_rev_parse(repo, "HEAD") or "") != before.head_oid
+                        or git_ops.in_progress_operation(repo) is not None):
+                    return False, changed
+                check = Path(tmp) / "check"
+                if (git_dir / "index").exists():
+                    shutil.copyfile(git_dir / "index", check)
+                now = proc.run(["git", "-C", str(repo), "write-tree"], timeout=proc.T_LOCAL,
+                               env={**os.environ, "GIT_INDEX_FILE": str(check.resolve())})
+                if now.returncode or now.stdout.strip() != before.index_tree_oid:
+                    return False, changed
+                # Two-tree checkout may replace a path ignored by this machine.
+                # Reject any newly introduced leaf that is already on disk.
+                added = proc.run(
+                    ["git", "-C", str(repo), "diff-tree", "--no-renames", "--diff-filter=A",
+                     "--name-only", "-r", "-z", before.worktree_tree_oid, worktree],
+                    timeout=proc.T_LOCAL,
+                )
+                if added.returncode or "\ufffd" in added.stdout:
+                    return False, "无法核实新增文件范围"
+                for name in added.stdout.split("\0"):
+                    if name:
+                        destination = _safe_repo_subpath(repo, name)
+                        if destination is None or os.path.lexists(destination):
+                            return False, "新增文件路径已被占用，保留现场"
+                if not run(files, "read-tree", "-m", "-u", before.worktree_tree_oid, worktree):
+                    return False, "文件已改变或存在路径冲突，未强制覆盖"
+                os.replace(lock, git_dir / "index")
+                installed = True
+            finally:
+                if not installed:
+                    lock.unlink(missing_ok=True)
     except OSError:
-        return
-    parent = path.parent
-    while parent != stop_at and stop_at in parent.parents:
-        try:
-            parent.rmdir()
-        except OSError:
-            break
-        parent = parent.parent
+        return False, "索引锁或文件访问失败，请复核现场"
+    return True, ""
 
 
-def _dissolve_known_draft_to_clean_head(repo: Path, prev_wip: WipSnapshot | None, head_tree: str) -> bool:
-    """Cleanly dissolve an already-synced draft back to `HEAD` so branch FF succeeds."""
-    head_paths = _tree_paths(repo, head_tree)
-    if head_paths is None:
-        return False
-    prev_paths = _tree_paths(repo, prev_wip.worktree_tree) if prev_wip else set()
-    if prev_paths is None:
-        return False
-
-    if prev_wip:
-        _save_local_backup_ref(repo, prev_wip.oid)
-        for rel in prev_paths - head_paths:
-            target = _safe_repo_subpath(repo, rel)
-            if target is not None:
-                _unlink_safe(target, repo)
-        for rel in prev_wip.empty_dirs:
-            target = _safe_repo_subpath(repo, rel)
-            if target is not None and target.is_dir():
-                try:
-                    target.rmdir()
-                except OSError:
-                    pass
-
-    r = proc.run(
-        ["git", "-C", str(repo), "reset", "--hard", "-q", "HEAD"],
-        timeout=proc.T_LOCAL,
-    )
-    return r.returncode == 0
+def _dissolve_known_draft_to_clean_head(
+    repo: Path, previous: WipSnapshot | None, before: WorktreeInspection, exclude_nested: set[str] | None,
+) -> bool:
+    tree = before.head_tree_oid
+    return _replace_snapshot(repo, before, tree, tree, previous=previous, exclude_nested=exclude_nested)[0]
 
 
 def hydrate_snapshot(
     repo: Path,
     target: WipSnapshot,
     *,
+    before: WorktreeInspection,
     prev_wip: WipSnapshot | None = None,
-    head_tree_oid: str = "",
+    exclude_nested: set[str] | None = None,
 ) -> tuple[bool, str]:
-    """Materialize `target` into working tree + `.git/index` without moving `HEAD`."""
-    target_paths = _tree_paths(repo, target.worktree_tree)
-    head_paths = _tree_paths(repo, head_tree_oid)
-    prev_paths = _tree_paths(repo, prev_wip.worktree_tree) if prev_wip else set()
-    if target_paths is None or head_paths is None or prev_paths is None:
-        return False, "无法读取快照目录树"
-
-    if prev_wip:
-        _save_local_backup_ref(repo, prev_wip.oid)
-
-    # 1. Remove files that existed in HEAD or previous synced WIP but are deleted in target.
-    for rel in (head_paths | prev_paths) - target_paths:
-        sub = _safe_repo_subpath(repo, rel)
-        if sub is not None:
-            _unlink_safe(sub, repo)
-
-    if prev_wip:
-        keep_empty = set(target.empty_dirs)
-        for rel in prev_wip.empty_dirs:
-            if rel not in keep_empty:
-                sub = _safe_repo_subpath(repo, rel)
-                if sub is not None and sub.is_dir():
-                    try:
-                        sub.rmdir()
-                    except OSError:
-                        pass
-
-    # 2. Materialize all files in target.worktree_tree via private temp index.
-    with tempfile.TemporaryDirectory(prefix="codesync-hydrate-") as tmp:
-        tmp_index = Path(tmp) / "index"
-        env = dict(os.environ)
-        env["GIT_INDEX_FILE"] = str(tmp_index)
-        rt = proc.run(
-            ["git", "-C", str(repo), "read-tree", target.worktree_tree],
-            timeout=proc.T_LOCAL,
-            env=env,
-        )
-        if rt.returncode != 0:
-            return False, "git read-tree (worktree) 失败"
-        co = proc.run(
-            ["git", "-C", str(repo), "checkout-index", "-a", "-f"],
-            timeout=proc.T_LOCAL,
-            env=env,
-        )
-        if co.returncode != 0:
-            return False, f"git checkout-index 失败: {(co.stderr or '').strip()[:100]}"
-
-    # 3. Restore exact staged state into the REAL `.git/index` without touching `HEAD`.
-    idx = proc.run(
-        ["git", "-C", str(repo), "read-tree", target.index_tree],
-        timeout=proc.T_LOCAL,
+    """Apply an incoming private draft without resetting HEAD or unrelated files."""
+    ok, error = _replace_snapshot(
+        repo, before, target.worktree_tree, target.index_tree,
+        previous=prev_wip, exclude_nested=exclude_nested,
     )
-    if idx.returncode != 0:
-        return False, "恢复暂存区索引失败"
-    proc.run(
-        ["git", "-C", str(repo), "update-index", "-q", "--refresh"],
-        timeout=proc.T_LOCAL,
-    )
-
-    # 4. Recreate empty subdirectories recorded in snapshot metadata.
+    if not ok:
+        return False, error
     for rel in target.empty_dirs:
         sub = _safe_repo_subpath(repo, rel)
         if sub is not None:
@@ -897,7 +957,6 @@ def hydrate_snapshot(
                 sub.mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
-
     return True, ""
 
 
@@ -914,10 +973,8 @@ def is_repo_wip_synced(repo: Path, state_snapshot: dict | None = None) -> bool:
     if not insp.ok or insp.is_clean:
         return False
     fp = insp.fingerprint
-    return fp in {
-        entry.get("last_published_worktree_fingerprint"),
-        entry.get("last_applied_worktree_fingerprint"),
-    }
+    return fp == (entry.get("last_applied_worktree_fingerprint")
+                  or entry.get("last_published_worktree_fingerprint"))
 
 
 @dataclass
@@ -932,8 +989,69 @@ class ShadowRepoOutcome:
     yielded: bool = False
     oversized_count: int = 0
     detail: str = ""
+    inspection: WorktreeInspection | None = field(default=None, repr=False)
+    draft: str = ""
+    project_key: str = ""
+    source_key: str = ""
+    sources: tuple[str, ...] = field(default=(), repr=False)
 
 
+# The daemon can transmit another project's draft while a large full scan
+# is in flight. Mutations of the same checkout are always serialized.
+_guard_lock = threading.Lock()
+_guards: dict[str, threading.RLock] = {}
+
+
+def common_dir(repo: Path) -> Path:
+    git_dir = _resolve_git_dir(repo)
+    if git_dir is None:
+        raise ValueError("无法解析工作树")
+    common = git_dir / "commondir"
+    if common.is_file():
+        git_dir = git_dir / common.read_text(encoding="utf-8").strip()
+    return git_dir.resolve(strict=True)
+
+
+def fetch_guard(repo: Path):
+    """All linked checkouts share the same Git reference store."""
+    return repo_guard(common_dir(repo))
+
+
+def repo_guard(repo: Path):
+    with _guard_lock:
+        return _guards.setdefault(normalize_repo_key(repo), threading.RLock())
+
+
+def _serial(function):
+    @wraps(function)
+    def run(repo, *args, **kwargs):
+        with repo_guard(repo):
+            return function(repo, *args, **kwargs)
+    return run
+
+
+def _fetch(repo: Path, route: wip_store.Route, do_pull: bool, links: bool = False) -> None:
+    layout = []
+    if links and do_pull:
+        from codesync.linked import PREFIX, CACHE
+        layout = [f"+{route.ref(PREFIX)}*:{CACHE}*"]
+    heads = "+refs/heads/*:refs/remotes/origin/*"
+    drafts = f"+{route.ref(REMOTE_WIP_PREFIX)}*:{LOCAL_REMOTE_WIP_PREFIX}*"
+    if do_pull and route.separate:
+        route.fetch(repo, drafts, *layout)
+        fetch = proc.run(
+            ["git", "-C", str(repo), "fetch", "--quiet", "--prune", "origin", heads],
+            timeout=proc.T_NET_LONG,
+        )
+        if fetch.returncode:
+            raise wip_store.Unavailable("正式分支拉取失败")
+    elif do_pull:
+        route.fetch(repo, heads, drafts, *layout)
+    else:
+        route.fetch(repo, drafts, *layout)
+
+
+@_serial
 def sync_repo_shadow(
     repo: Path,
     *,
@@ -944,8 +1062,15 @@ def sync_repo_shadow(
     rebase: bool = True,
     exclude_nested: set[str] | None = None,
     inventory: wip_store.Inventory | None = None,
+    safe_resume: bool = False,
+    links: bool = False,
+    fetched: set[tuple[Path, wip_store.Route]] | None = None,
 ) -> ShadowRepoOutcome:
     """Full single-repo reconciliation in Shadow WIP mode (`pull` + `wip` + `push`)."""
+    if safe_resume:
+        do_push = False
+        if not do_pull or skip_wip or not pushable:
+            return ShadowRepoOutcome(repo=repo, ok=False, detail="当前工作区未启用私有草稿")
     if git_ops.in_progress_operation(repo) is not None:
         op_name = git_ops.in_progress_operation(repo)
         return ShadowRepoOutcome(
@@ -992,12 +1117,10 @@ def sync_repo_shadow(
     wip_state = load_wip_state()
     ledger = dict(wip_state.get("Entries", {}).get(key) or {})
 
-    synced_fps = {
-        fp for fp in (
-            ledger.get("last_published_worktree_fingerprint"),
-            ledger.get("last_applied_worktree_fingerprint"),
-        ) if fp
-    }
+    # Only the latest acknowledged snapshot authorizes replacement. Editing
+    # back to the contents of an older publication is a real local change.
+    synced_fps = {ledger.get("last_applied_worktree_fingerprint")
+                  or ledger.get("last_published_worktree_fingerprint")}
     is_clean = insp.is_clean
     is_synced_draft = (not is_clean) and (insp.fingerprint in synced_fps)
     is_unsynced_local = (not is_clean) and (not is_synced_draft)
@@ -1013,22 +1136,20 @@ def sync_repo_shadow(
         return outcome
     try:
         route = (inventory or wip_store.Inventory()).resolve(origin)
-        heads = "+refs/heads/*:refs/remotes/origin/*"
-        drafts = f"+{route.ref(REMOTE_WIP_PREFIX)}*:{LOCAL_REMOTE_WIP_PREFIX}*"
-        if do_pull and route.separate:
-            route.fetch(repo, drafts)
-            fetch = proc.run(
-                ["git", "-C", str(repo), "fetch", "--quiet", "--prune", "origin", heads],
-                timeout=proc.T_NET_LONG,
-            )
-            if fetch.returncode:
-                return ShadowRepoOutcome(repo=repo, ok=False, detail="正式分支拉取失败")
-        elif do_pull:
-            route.fetch(repo, heads, drafts)
-        elif not is_clean:
-            route.fetch(repo, drafts)
+        if do_pull or not is_clean:
+            shared = common_dir(repo)
+            with fetch_guard(repo):
+                group = (shared, route)
+                # Within one full pass all linked checkouts use identical
+                # wildcard refspecs. Don't race dozens of git fetch --prune.
+                if not (do_pull and fetched is not None and group in fetched):
+                    _fetch(repo, route, do_pull, links)
+                    if do_pull and fetched is not None:
+                        fetched.add(group)
     except wip_store.Unavailable as exc:
         return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
+    except (OSError, ValueError):
+        return ShadowRepoOutcome(repo=repo, ok=False, detail="暂时无法读取远端或共享引用，已保留本地内容")
 
     rem_wip_ref = local_remote_wip_ref(branch)
     expected = _rev_parse(repo, rem_wip_ref) or ""
@@ -1036,23 +1157,138 @@ def sync_repo_shadow(
     if expected and (not remote_wip or remote_wip.branch != branch):
         return ShadowRepoOutcome(repo=repo, ok=False, detail="远端草稿格式或分支异常，已停止同步")
 
+    def clear_ledger(st: dict) -> None:
+        st["Entries"].pop(key, None)
+
+    def record_applied(current: WorktreeInspection, draft: WipSnapshot) -> None:
+        def save(st: dict) -> None:
+            st["Entries"][key] = {
+                **dict(st["Entries"].get(key) or {}),
+                "last_applied_wip_oid": draft.oid,
+                "last_applied_worktree_fingerprint": current.fingerprint,
+                "base_head_oid": current.head_oid,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        update_wip_state(save)
+        from codesync.checkpoint import pending_ref
+        proc.run(["git", "-C", str(repo), "update-ref", "-d", pending_ref(branch), draft.oid],
+                 timeout=proc.T_QUICK)
+
+    def review(detail: str) -> ShadowRepoOutcome:
+        return ShadowRepoOutcome(repo=repo, ok=False, detail=detail)
+
+    if (branch != insp.branch or _current_branch(repo) != branch or git_ops.origin_url(repo) != origin
+            or _rev_parse(repo, "HEAD") != insp.head_oid or git_ops.in_progress_operation(repo) is not None
+            or has_active_index_lock(repo)):
+        return review("项目、分支或索引在传输期间变化，已保留本机内容")
+
+    # The reply to a successful upload may have been lost, or an independent
+    # checkout may contain exactly the same draft. Verify both trees once.
+    if (remote_wip and not is_clean and prev_wip_oid != remote_wip.oid
+            and remote_wip.base_head == insp.head_oid and not insp.oversized
+            and remote_wip.worktree_tree == insp.worktree_tree_oid
+            and remote_wip.index_tree == insp.index_tree_oid):
+        if not _same_content(insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)):
+            return review("确认草稿时本地内容变化，稍后重试")
+        record_applied(insp, remote_wip)
+        prev_wip, prev_wip_oid = remote_wip, remote_wip.oid
+        synced_fps = {insp.fingerprint}
+        is_synced_draft, is_unsynced_local = True, False
+
+    def preserve_conflict() -> ShadowRepoOutcome:
+        outcome.conflict = True
+        if do_push and pushable:
+            local_snap = create_wip_commit(repo, insp, parent_wip_oid=prev_wip_oid)
+            if not local_snap:
+                return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail="冲突快照创建失败")
+            host = re.sub(r"[^A-Za-z0-9_-]+", "-", socket.gethostname()).strip("-") or "host"
+            ref = f"{CONFLICT_WIP_PREFIX}{host}-{branch_wip_key(branch)}-{local_snap.oid}"
+            try:
+                route.push(repo, ref, local_snap.oid, expected="")
+            except wip_store.Unavailable as exc:
+                return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail=str(exc))
+        followups.add(
+            f"{repo.name} 存在跨机未提交草稿冲突",
+            "远端与本机均有修改，未覆盖工作区。请对比后手动合并。",
+            [f'git -C "{repo}" status --short --branch', f'git -C "{repo}" diff {rem_wip_ref}'],
+            "wip-conflict", identity=str(repo),
+        )
+        return outcome
+
+    if not remote_wip and prev_wip_oid and not is_clean:
+        if not do_pull:
+            # A flush cannot resurrect a remote discard or consume a deletion.
+            return outcome if is_synced_draft else preserve_conflict()
+        if not is_synced_draft:
+            return preserve_conflict()
+        try:
+            archived = route.retired(repo, prev_wip_oid)
+        except wip_store.Unavailable as exc:
+            return review(str(exc))
+        # Older clients did not write retirement markers. Exact incorporation
+        # in a verified fast-forward commit is also sufficient evidence.
+        target = _rev_parse(repo, f"refs/remotes/origin/{branch}")
+        covered = (target and target != insp.head_oid and _is_ancestor(repo, insp.head_oid, target)
+                   and _rev_parse(repo, target + "^{tree}") == insp.worktree_tree_oid)
+        if not archived and not covered:
+            return review("旧草稿不在活动引用中且无法确认归档，未覆盖或重新发布")
+        if not _dissolve_known_draft_to_clean_head(repo, prev_wip, insp, exclude_nested):
+            return review("工作区已变化，保留本机草稿")
+        outcome.dissolved_stale_draft = True
+        update_wip_state(clear_ledger)
+        previous_head = insp.head_oid
+        insp = inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)
+        if not insp.is_clean or insp.head_oid != previous_head or insp.branch != branch:
+            return review("旧草稿已备份，工作区再次变化")
+        is_clean, is_synced_draft = True, False
+        prev_wip, prev_wip_oid = None, ""
+    elif not remote_wip and prev_wip_oid and is_clean and do_pull:
+        update_wip_state(clear_ledger)
+        prev_wip, prev_wip_oid = None, ""
+
+    if do_pull and is_unsynced_local and remote_wip and remote_wip.oid != prev_wip_oid:
+        # Fetching a newer formal commit must not autostash or rebase over a
+        # genuine simultaneous draft. Preserve the exact pre-merge version.
+        if (remote_wip.base_head != insp.head_oid or remote_wip.fingerprint != insp.fingerprint) and not (
+            remote_wip.base_head == insp.head_oid and remote_wip.carries_no_file_changes(insp.head_tree_oid)
+        ):
+            return preserve_conflict()
+    if do_pull and safe_resume and (not _same_content(
+        insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False),
+    ) or insp.oversized):
+        return ShadowRepoOutcome(repo=repo, ok=False, detail="本地修改未稳定或无法完整传输，保留现场")
+
     if do_pull:
         remote_branch_oid = _rev_parse(repo, f"refs/remotes/origin/{branch}")
         if remote_branch_oid and insp.head_oid and remote_branch_oid != insp.head_oid:
             local_is_behind_only = _is_ancestor(repo, insp.head_oid, remote_branch_oid)
             remote_is_behind_only = _is_ancestor(repo, remote_branch_oid, insp.head_oid)
 
+            if safe_resume and (not local_is_behind_only or is_unsynced_local):
+                return review("本机有独立修改或分支分叉，需要复核")
+            if not remote_is_behind_only and not is_clean:
+                # A formal commit on another machine is not proof that it
+                # contains an outstanding draft. Never autostash dirty work.
+                if is_unsynced_local:
+                    return preserve_conflict()
+                if not (local_is_behind_only and remote_wip and remote_wip.oid != prev_wip_oid
+                        and remote_wip.base_head == remote_branch_oid):
+                    return review("远端正式提交前进，仍有未收尾草稿，已保留双方版本")
+            if not _same_content(insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)):
+                return ShadowRepoOutcome(repo=repo, ok=False, detail="拉取期间本地工作区变化，已停止对齐")
             if local_is_behind_only:
                 # Remote branch moved forward!
                 if is_synced_draft:
                     # Tuesday-morning case: dissolve already-uploaded old draft cleanly.
-                    if _dissolve_known_draft_to_clean_head(repo, prev_wip, insp.head_tree_oid):
+                    if _dissolve_known_draft_to_clean_head(repo, prev_wip, insp, exclude_nested):
                         outcome.dissolved_stale_draft = True
                         is_clean = True
                         is_synced_draft = False
+                    else:
+                        return ShadowRepoOutcome(repo=repo, ok=False, detail="本地草稿已变化，保留现场")
                 if is_clean:
                     ff = proc.run(
-                        ["git", "-C", str(repo), "merge", "--ff-only", "--quiet", f"refs/remotes/origin/{branch}"],
+                        ["git", "-C", str(repo), "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", f"refs/remotes/origin/{branch}"],
                         timeout=proc.T_LOCAL,
                     )
                     if ff.returncode != 0:
@@ -1061,14 +1297,10 @@ def sync_repo_shadow(
                             detail=git_ops._short_err(ff.stderr or "", ff.stdout or ""),
                         )
                 else:
-                    # Genuine unsynced local edits + remote formal commit -> pull --rebase --autostash
-                    pull_res = git_ops._run_one(repo, "pull", rebase=rebase)
-                    if not pull_res.ok:
-                        return ShadowRepoOutcome(repo=repo, ok=False, detail=pull_res.detail)
+                    return review("本地改动尚未安全保存")
             elif not remote_is_behind_only:
-                # Formal commits diverged across machines -> pull --rebase --autostash
-                if is_synced_draft:
-                    _dissolve_known_draft_to_clean_head(repo, prev_wip, insp.head_tree_oid)
+                if not is_clean:
+                    return review("仅在工作区干净时处理分叉的正式提交")
                 pull_res = git_ops._run_one(repo, "pull", rebase=rebase)
                 if not pull_res.ok:
                     return ShadowRepoOutcome(repo=repo, ok=False, detail=pull_res.detail)
@@ -1093,27 +1325,7 @@ def sync_repo_shadow(
         remote_wip = None
         should_delete_remote_wip = True
 
-    def preserve_conflict() -> ShadowRepoOutcome:
-        outcome.conflict = True
-        if do_push and pushable:
-            local_snap = create_wip_commit(repo, insp, parent_wip_oid=prev_wip_oid)
-            if not local_snap:
-                return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail="冲突快照创建失败")
-            host = re.sub(r"[^A-Za-z0-9_-]+", "-", socket.gethostname()).strip("-") or "host"
-            ref = f"{CONFLICT_WIP_PREFIX}{host}-{branch_wip_key(branch)}-{local_snap.oid}"
-            try:
-                route.push(repo, ref, local_snap.oid, expected="")
-            except wip_store.Unavailable as exc:
-                return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail=str(exc))
-        followups.add(
-            f"{repo.name} 存在跨机未提交草稿冲突",
-            "远端与本机均有修改，未覆盖工作区。请对比后手动合并。",
-            [f'git -C "{repo}" status --short --branch', f'git -C "{repo}" diff {rem_wip_ref}'],
-            "wip-conflict", identity=str(repo),
-        )
-        return outcome
-
-    known_oids = {ledger.get("last_published_wip_oid"), ledger.get("last_applied_wip_oid")}
+    known_oids = {prev_wip_oid}
     if not do_pull and remote_wip and not is_clean and remote_wip.oid not in known_oids:
         if is_unsynced_local:
             return preserve_conflict()
@@ -1128,6 +1340,8 @@ def sync_repo_shadow(
                 # A different base does not prove this machine incorporated
                 # another writer's draft. Never retire an unseen snapshot.
                 return preserve_conflict()
+            else:
+                return review("私有草稿与正式分支基线不同，请先核对")
         elif remote_wip.base_head == insp.head_oid:
             if remote_wip.oid in known_oids:
                 if is_clean:
@@ -1137,28 +1351,31 @@ def sync_repo_shadow(
                 # Brand-new WIP snapshot from another machine!
                 if is_clean or is_synced_draft:
                     ok, msg = hydrate_snapshot(
-                        repo, remote_wip, prev_wip=prev_wip, head_tree_oid=insp.head_tree_oid,
+                        repo, remote_wip, before=insp, prev_wip=prev_wip, exclude_nested=exclude_nested,
                     )
                     if not ok:
                         return ShadowRepoOutcome(repo=repo, ok=False, detail=msg)
                     outcome.hydrated = True
-                    insp = inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)
-                    applied_fp = insp.fingerprint if insp.ok else remote_wip.fingerprint
-
-                    def save_applied(st: dict) -> None:
-                        st["Entries"][key] = {
-                            **dict(st["Entries"].get(key) or {}),
-                            "last_applied_wip_oid": remote_wip.oid,
-                            "last_applied_worktree_fingerprint": applied_fp,
-                            "base_head_oid": insp.head_oid,
-                            "updated_at": datetime.now(timezone.utc).isoformat(),
-                        }
-                    update_wip_state(save_applied)
+                    insp = inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False,
+                                            received=remote_wip)
+                    if (not insp.ok or insp.branch != branch or insp.head_oid != remote_wip.base_head
+                            or insp.worktree_tree_oid != remote_wip.worktree_tree
+                            or insp.index_tree_oid != remote_wip.index_tree):
+                        return ShadowRepoOutcome(repo=repo, ok=False, detail="草稿写回后又有修改，未确认接收")
+                    record_applied(insp, remote_wip)
                     is_clean = insp.is_clean
                     is_synced_draft = not is_clean
                     is_unsynced_local = False
                 else:
                     return preserve_conflict()
+
+    if safe_resume:
+        if (not is_clean and not outcome.hydrated and (
+                not remote_wip or remote_wip.base_head != insp.head_oid
+                or remote_wip.worktree_tree != insp.worktree_tree_oid
+                or remote_wip.index_tree != insp.index_tree_oid
+        )) or (is_clean and remote_wip is not None) or (not remote_branch_oid and not (repo / ".git").is_file()):
+            return ShadowRepoOutcome(repo=repo, ok=False, detail="当前草稿或正式版本尚未确认，保留本机内容")
 
     # 3. Push formal branch commits (if ahead) and publish/clean Shadow WIP ref.
     if do_push and pushable:
@@ -1167,6 +1384,8 @@ def sync_repo_shadow(
             return ShadowRepoOutcome(repo=repo, ok=False, detail=push_res.detail)
 
         if should_delete_remote_wip and is_clean:
+            if not _same_content(insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)):
+                return ShadowRepoOutcome(repo=repo, ok=False, detail="拉取期间本地工作区变化，保留远端草稿")
             try:
                 route.push(repo, remote_wip_ref(branch), "", expected=expected)
             except wip_store.Unavailable as exc:
@@ -1174,14 +1393,13 @@ def sync_repo_shadow(
             proc.run(["git", "-C", str(repo), "update-ref", "-d", rem_wip_ref, expected], timeout=proc.T_QUICK)
             outcome.cleared_remote_wip = True
 
-            def clear_ledger(st: dict) -> None:
-                st["Entries"].pop(key, None)
             update_wip_state(clear_ledger)
         elif not is_clean and not outcome.conflict:
             need_publish = (
                 is_unsynced_local
                 or remote_wip is None
-                or remote_wip.fingerprint != insp.fingerprint
+                or remote_wip.worktree_tree != insp.worktree_tree_oid
+                or remote_wip.index_tree != insp.index_tree_oid
             )
             if need_publish:
                 parent_oid = remote_wip.oid if (remote_wip and remote_wip.base_head == insp.head_oid) else prev_wip_oid
@@ -1206,6 +1424,13 @@ def sync_repo_shadow(
                     }
                 update_wip_state(save_published)
 
+    outcome.inspection = insp
+    outcome.project_key = route.project_key
+    outcome.source_key = wip_store.source_key(origin)
+    if route.target:
+        outcome.sources = tuple(n.casefold() for n in (route.source_name, route.target.full_name) if n)
+    if not insp.is_clean:
+        outcome.draft = (snap.oid if outcome.published_wip else (remote_wip.oid if remote_wip else ""))
     return outcome
 
 
@@ -1219,12 +1444,21 @@ def parallel_shadow_sync(
     do_push: bool = True,
     rebase: bool = True,
     exclude_map: dict[Path, set[str]] | None = None,
+    link_config=None,
+    receive_only: bool = False,
 ) -> list[ShadowRepoOutcome]:
     """Run Shadow WIP sync across repositories in parallel with retry on transient error."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    import threading
 
-    skipped = skip_names or set()
+    skipped = set(skip_names or ())
+    if skipped:
+        for p in pull_repos:
+            if (p / ".git").is_file():
+                try:
+                    if common_dir(p).parent.name in skipped:
+                        skipped.add(p.name)
+                except (OSError, ValueError):
+                    skipped.add(p.name)
     total = len(pull_repos)
     if total == 0:
         output.detail("(无 repo 可操作)")
@@ -1237,21 +1471,29 @@ def parallel_shadow_sync(
     lock = threading.Lock()
 
     inventory = wip_store.Inventory()
+    fetched: set[tuple[Path, wip_store.Route]] = set()
 
     def run_single(repo: Path) -> ShadowRepoOutcome:
         from codesync import daemon as daemon_mod
         if daemon_mod.should_abort_background_sync():
             return ShadowRepoOutcome(repo=repo, ok=True, yielded=True)
-        return sync_repo_shadow(
+        result = sync_repo_shadow(
             repo,
             do_pull=do_pull,
             do_push=do_push,
             pushable=(repo in pushable_set),
             skip_wip=(repo.name in skipped),
             inventory=inventory,
+            fetched=fetched,
+            links=link_config is not None,
+            safe_resume=receive_only,
             rebase=rebase,
             exclude_nested=(exclude_map or {}).get(repo),
         )
+        if do_pull and repo in pushable_set and repo.name not in skipped:
+            from codesync import continuity
+            continuity.observed(result)
+        return result
 
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         futures = {ex.submit(run_single, r): r for r in pull_repos}
@@ -1288,6 +1530,9 @@ def parallel_shadow_sync(
                 extra = f"  {output.hilite(' · '.join(tags), 'cyan')}" if tags else ""
                 output.info(f"  [{idx:>{width}}/{total}] {output.hilite('✓', 'green')} {name}{extra}")
 
+    if link_config and do_pull and (do_push or receive_only) and not any(o.yielded for o in outcomes):
+        from codesync.linked import reconcile_batch
+        outcomes.extend(reconcile_batch(link_config, inventory, outcomes, fetched, receive_only=receive_only))
     if quiet_count:
         output.detail(f"  · {quiet_count} 个 repo 已同步且草稿无变化")
     return outcomes

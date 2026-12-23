@@ -28,11 +28,11 @@ def _positive_worker_count(value: str) -> int:
 # config-path, migrate-config, plain --help, `trash list` — is local-only and
 # must not pay for SSH setup, which can block on an HTTPS host-key probe.
 _SSH_COMMANDS = frozenset({
-    "sync", "pull", "push", "init", "fork-setup", "rename", "delete",
+    "sync", "resume", "pull", "push", "init", "fork-setup", "rename", "delete",
 })
 
 _CODE_ROOT_COMMANDS = frozenset({
-    "sync", "pull", "push", "fork-setup", "rename", "delete", "trash",
+    "sync", "resume", "pull", "push", "fork-setup", "rename", "delete", "trash",
 })
 
 
@@ -358,6 +358,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="command", metavar="<命令>", title="命令")
 
+    p_resume = sub.add_parser(
+        "resume",
+        help="换机接续当前受管一级工作区，只接收已确认的版本",
+        description="仅核对当前受管仓库和分支，接收可安全快进的提交及私有草稿。不会推送或切换分支。",
+    )
+    p_resume.add_argument("--json", action="store_true", help="输出本次接续状态，便于开发工具读取")
+
     p_sync = sub.add_parser(
         "sync",
         help="一键同步：克隆、发布、自动提交、拉取（rebase）、推送",
@@ -655,6 +662,10 @@ def main(argv: list[str] | None = None) -> int:
     # SSH setup can reach the network; pay that cost only after the local
     # configuration has passed preflight.
     _configure_ssh_if_needed(args)
+
+    if args.command == "resume":
+        from codesync.resume import run
+        return run(machine=args.json)
 
     if args.command == "sync":
         from codesync.sync import run_sync

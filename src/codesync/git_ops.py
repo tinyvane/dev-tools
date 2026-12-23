@@ -476,8 +476,28 @@ def find_duplicate_origins(
         url = origins.get(repo, "")
         if url:
             groups.setdefault(_normalize_origin(url), []).append(repo)
-    return {k: sorted(v, key=lambda p: p.name.lower())
-            for k, v in groups.items() if len(v) > 1}
+    def independent(checkouts: list[Path]) -> list[Path]:
+        # Multiple branches of one worktree family intentionally share origin.
+        # Hide only validated Git backlinks, never a second independent clone.
+        from codesync.shadow_wip import common_dir, _resolve_git_dir
+        by_store: dict[Path, Path] = {}
+        for folder in sorted(checkouts, key=lambda p: (p / ".git").is_file()):
+            key = folder
+            try:
+                gitdir = _resolve_git_dir(folder)
+                common = common_dir(folder)
+                if gitdir and gitdir.resolve() == common:
+                    key = common
+                elif gitdir and gitdir.resolve().parent == common / "worktrees":
+                    backlink = (gitdir / "gitdir").read_text(encoding="utf-8").strip()
+                    if (gitdir / backlink).samefile(folder / ".git"):
+                        key = common
+            except (OSError, ValueError, RuntimeError):
+                pass
+            by_store.setdefault(key, folder)
+        return sorted(by_store.values(), key=lambda p: p.name.lower())
+
+    return {k: selected for k, v in groups.items() if len(v) > 1 and len(selected := independent(v)) > 1}
 
 
 # ---------- nested repo discovery (v2.8.0) ----------
@@ -928,7 +948,9 @@ def _run_one(repo: Path, op: str, *, rebase: bool = True) -> OpResult:
             args += ["--ff-only", "--quiet"]
 
     try:
-        r = proc.run(args, timeout=_OP_TIMEOUT_SEC)
+        # Failure classifiers below parse Git's diagnostics. Do not change
+        # the user's language or depend on the desktop session's locale.
+        r = proc.run(args, timeout=_OP_TIMEOUT_SEC, env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"})
         ok = r.returncode == 0
         combined = (r.stderr or "") + "\n" + (r.stdout or "")
         if not ok and op == "pull" and _PULL_NO_REMOTE_REF_RE.search(combined) \
@@ -1371,27 +1393,22 @@ def _dirty_submodules(repo: Path) -> list[str]:
     Returns the gitlink paths so the caller can warn that they go un-synced.
     """
     porcelain = proc.run(
-        ["git", "-C", str(repo), "status", "--porcelain"],
+        ["git", "--no-optional-locks", "-C", str(repo), "status", "--porcelain=v1",
+         "--no-renames", "--untracked-files=no", "-z"],
         timeout=proc.T_QUICK,
     )
     if porcelain.returncode != 0:
         return []
-    # Paths git reports as changed (strip the 2-char XY status + space).
-    changed = [ln[3:].strip() for ln in porcelain.stdout.splitlines() if ln.strip()]
+    changed = {line[3:] for line in porcelain.stdout.split("\0") if len(line) > 3}
     if not changed:
         return []
-    # Which of those are gitlinks (mode 160000)?
+    # Enumerate index paths instead of passing every edited path on the
+    # command line. This also works with tabs, non-ASCII names and large edits.
     ls = proc.run(
-        ["git", "-C", str(repo), "ls-files", "-s", "--", *changed],
+        ["git", "-C", str(repo), "ls-files", "-s", "-z"],
         timeout=proc.T_QUICK,
     )
     if ls.returncode != 0:
         return []
-    subs: list[str] = []
-    for ln in ls.stdout.splitlines():
-        # format: "<mode> <sha> <stage>\t<path>"
-        if ln.startswith("160000 "):
-            path = ln.split("\t", 1)[-1].strip()
-            if path:
-                subs.append(path)
-    return subs
+    return [path for line in ls.stdout.split("\0")
+            if line.startswith("160000 ") and (path := line.partition("\t")[2]) in changed]

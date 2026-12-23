@@ -270,6 +270,46 @@ def daemon_sync_mutex(timeout_sec: float = 120.0) -> Iterator[bool]:
             pass
 
 
+class BackgroundGate:
+    """One OS lock, shared only by worker threads inside this daemon.
+
+    All foreground processes still take the exclusive daemon-sync lock.
+    The private checkpoint worker uses the same per-worktree lock as full
+    reconciliation, so unrelated repositories need not wait for a full pass.
+    """
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._users = 0
+        self._lease = None
+
+    @contextmanager
+    def enter(self, timeout: float = 120.0) -> Iterator[bool]:
+        with self._guard:
+            if not self._users:
+                lease = daemon_sync_mutex(timeout_sec=timeout)
+                acquired = lease.__enter__()
+                if acquired:
+                    self._lease = lease
+                else:
+                    lease.__exit__(None, None, None)
+            else:
+                acquired = True
+            if acquired:
+                self._users += 1
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._guard:
+                    self._users -= 1
+                    if not self._users:
+                        self._lease.__exit__(None, None, None)
+                        self._lease = None
+
+
+_background = BackgroundGate()
+
+
 def is_sync_mutex_locked() -> bool:
     """Non-blocking probe returning True when `daemon-sync.lock` is currently held."""
     mutex_path = paths.config_dir() / "daemon-sync.lock"
@@ -513,7 +553,7 @@ def scan_repo_signature(
         except OSError:
             continue
 
-    git_dir = repo / ".git"
+    git_dir = shadow_wip._resolve_git_dir(repo) or (repo / ".git")
     head_mtime = _stat_mtime_ns(git_dir / "HEAD")
     index_mtime = _stat_mtime_ns(git_dir / "index")
     return (max_mtime, file_count, dir_count, head_mtime, index_mtime)
@@ -559,7 +599,7 @@ def scan_root_signature(code_roots: list[Path], skip_publish: set[str]) -> tuple
 
 
 def _repo_has_active_lock(repo: Path) -> bool:
-    git_dir = repo / ".git"
+    git_dir = shadow_wip._resolve_git_dir(repo) or (repo / ".git")
     if (git_dir / "index.lock").exists():
         return True
     return git_ops.in_progress_operation(repo) is not None
@@ -730,7 +770,9 @@ class _WindowsSessionWatcher:
         self._hwnd = None
         self._thread: threading.Thread | None = None
         self._user32 = None
+        self.on_power = None
         self.active = False
+        self.power_active = False
 
     def start(self) -> bool:
         if sys.platform != "win32":
@@ -753,6 +795,12 @@ class _WindowsSessionWatcher:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
 
+    def power(self, sleeping: bool) -> None:
+        if self.on_power:
+            self.on_power(sleeping)
+        (self.locked_event if sleeping else self.unlocked_event).set()
+        self.wakeup_event.set()
+
     def _run_message_loop(self) -> None:
         try:
             import ctypes
@@ -762,6 +810,10 @@ class _WindowsSessionWatcher:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
             self._user32 = user32
+            kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wt.HMODULE
+            user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.DestroyWindow.argtypes = [wt.HWND]
 
             wndproc_t = ctypes.WINFUNCTYPE(
                 ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
@@ -798,14 +850,16 @@ class _WindowsSessionWatcher:
 
             @wndproc_t
             def _wnd_proc(hwnd, msg, wparam, lparam):
+                if msg == 0x0218:  # WM_POWERBROADCAST
+                    if wparam in (4, 7, 18):
+                        self.power(int(wparam) == 4)
+                    return 1
                 if msg == self.WM_WTSSESSION_CHANGE:
                     code = int(wparam)
                     if code == self.WTS_SESSION_LOCK:
-                        self.locked_event.set()
-                        self.wakeup_event.set()
+                        self.power(True)
                     elif code == self.WTS_SESSION_UNLOCK:
-                        self.unlocked_event.set()
-                        self.wakeup_event.set()
+                        self.power(False)
                     return 0
                 if msg == self.WM_CLOSE:
                     user32.DestroyWindow(hwnd)
@@ -834,18 +888,31 @@ class _WindowsSessionWatcher:
                 return
             self._hwnd = hwnd
             self.active = bool(wtsapi32.WTSRegisterSessionNotification(hwnd, 0))
+            subscribe = getattr(user32, "RegisterSuspendResumeNotification", None)
+            registration = None
+            if subscribe:
+                subscribe.argtypes = [wt.HANDLE, wt.DWORD]
+                subscribe.restype = wt.HANDLE
+                registration = subscribe(hwnd, 0)  # DEVICE_NOTIFY_WINDOW_HANDLE
+            self.power_active = bool(registration)
             self._ready.set()
-            if not self.active:
+            if not self.active and not self.power_active:
                 user32.DestroyWindow(hwnd)
                 return
-
             msg = wt.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
-            wtsapi32.WTSUnRegisterSessionNotification(hwnd)
+            if registration:
+                user32.UnregisterSuspendResumeNotification.argtypes = [wt.HANDLE]
+                user32.UnregisterSuspendResumeNotification(registration)
+            if self.active:
+                wtsapi32.WTSUnRegisterSessionNotification(hwnd)
         except Exception:
             self._ready.set()
+        finally:
+            self.active = self.power_active = False
+            self._hwnd = None
 
 
 # ---------- Remote delta probe ----------
@@ -899,6 +966,7 @@ class DaemonEngine:
         self.root_last_change: float | None = None
         self.remote_cache: dict[str, tuple[str, bool]] | None = None
         self.last_remote_check_mono: float = 0.0
+        self.last_incoming_check: float = 0.0
         self.last_full_sync_mono: float = 0.0
         self.last_step_end_wall: float | None = None
         self.prev_screen_locked: bool | None = None
@@ -985,10 +1053,16 @@ class DaemonEngine:
         self.active_since = _utc_now_iso()
         self._persist_state()
         try:
-            with daemon_sync_mutex() as locked:
+            with _background.enter() as locked:
                 if not locked:
                     log_daemon("已有同步任务在运行，跳过本轮全量同步")
                     return 0
+                from codesync import continuity
+                service = continuity.current(cfg)
+                owner = cfg.auto_clone.owner if cfg.auto_clone else ""
+                # Capture the cursor BEFORE the full sweep. A push made after
+                # its checkout was visited must still trigger a targeted read.
+                cursor = probe_remote_inventory(owner) if service and owner else None
                 if abortable:
                     with _abortable_background_sync():
                         rc = sync_mod.run_sync(daemon_mode=True, interactive=False)
@@ -1015,8 +1089,8 @@ class DaemonEngine:
                 self.repo_last_change.clear()
                 self.root_last_change = None
                 self._refresh_baselines(cfg)
-                if cfg.auto_clone and cfg.auto_clone.owner:
-                    probed = probe_remote_inventory(cfg.auto_clone.owner)
+                if owner:
+                    probed = cursor if service else probe_remote_inventory(owner)
                     if probed is not None:
                         self.remote_cache = probed
                 self.synced_count += 1
@@ -1029,6 +1103,38 @@ class DaemonEngine:
                     self.last_detail = f"全量同步返回码 {rc} ({reason})"
                     log_daemon(self.last_detail)
                 return rc
+        finally:
+            self.active_sync = None
+            self.active_since = None
+
+    def _receive(self, cfg: cfg_mod.Config, repos: list[Path]) -> int:
+        """A remote hint may only trigger receipt in already known workspaces."""
+        from codesync import continuity, updater
+        self.active_sync = f"核对 {len(repos)} 个工作区的远端草稿"
+        self.active_since = _utc_now_iso()
+        self._persist_state()
+        try:
+            with _background.enter() as held, _abortable_background_sync():
+                if not held or should_abort_background_sync():
+                    return DAEMON_YIELDED_RC
+                if (continuity.current(cfg) is None or cfg_mod.load() != cfg or cfg_mod.code_root_problems(cfg)
+                        or not updater.enforce_up_to_date(cfg.update)):
+                    self.last_result = "waiting"
+                    self.last_detail = "等待核实同步目录、配置及客户端版本"
+                    return 1
+                outcomes = shadow_wip.parallel_shadow_sync(
+                    repos, set(repos), max_workers=min(4, (cfg.sync or cfg_mod.SyncConfig()).net_workers or 4),
+                    exclude_map={p: continuity.exclusions(p, cfg) for p in repos},
+                    link_config=cfg if cfg.daemon.linked_worktrees else None, do_push=False, receive_only=True,
+                )
+                if should_abort_background_sync() or any(o.yielded for o in outcomes):
+                    return DAEMON_YIELDED_RC
+                failed = sum(not r.ok or r.conflict for r in outcomes)
+                self.last_result = "warning" if failed else "ok"
+                self.last_detail = self.active_sync + (f"，{failed} 个待核对" if failed else "，已完成")
+                self.synced_count += 1
+                log_daemon(self.last_detail)
+                return 1 if failed else 0
         finally:
             self.active_sync = None
             self.active_since = None
@@ -1051,7 +1157,7 @@ class DaemonEngine:
         self._persist_state()
 
         try:
-            with daemon_sync_mutex() as locked:
+            with _background.enter() as locked:
                 if not locked:
                     return 0
                 from codesync.updater import enforce_up_to_date
@@ -1202,6 +1308,8 @@ class DaemonEngine:
             if probed_lock is not None:
                 if self.prev_screen_locked is False and probed_lock is True:
                     session_locked = True
+                    from codesync import continuity
+                    continuity.screen_locked()
                 elif self.prev_screen_locked is True and probed_lock is False:
                     session_unlocked = True
                 self.prev_screen_locked = probed_lock
@@ -1296,6 +1404,8 @@ class DaemonEngine:
             return 0 if rc == DAEMON_YIELDED_RC else rc
 
         # 1. Local signature scan
+        from codesync import continuity
+        service = continuity.current(cfg)
         all_repos, exclude_map = self._discover_repos(cfg)
         pub_skip = set(cfg.publish.skip) if cfg.publish else set()
         current_keys: set[str] = set()
@@ -1311,6 +1421,8 @@ class DaemonEngine:
             if prev_sig is None or sig != prev_sig:
                 self.repo_baselines[key] = sig
                 self.repo_last_change[key] = mono
+                if service:
+                    service.poll_change(repo)
 
         # Prune vanished repos (triggers root signature change as well)
         vanished = set(self.repo_baselines) - current_keys
@@ -1350,24 +1462,40 @@ class DaemonEngine:
             self._persist_state()
             return rc
 
-        # 4. Wake-from-sleep or periodic remote delta poll
-        if wake_detected or (mono - self.last_remote_check_mono) >= remote_sec:
-            self.last_remote_check_mono = mono
+        # 4. Check already mapped projects between regular discovery polls.
+        # Never infer a deletion, new directory or ownership from a timestamp.
+        regular = wake_detected or (mono - self.last_remote_check_mono) >= remote_sec
+        quick = (service and self.remote_cache and
+                 mono - max(self.last_remote_check_mono, self.last_incoming_check) >= 45)
+        if regular or quick:
+            self.last_incoming_check = mono
+            if regular:
+                self.last_remote_check_mono = mono
             owner = cfg.auto_clone.owner if cfg.auto_clone else ""
+            backstop = regular and (mono - self.last_full_sync_mono) >= FULL_SYNC_BACKSTOP_SEC
             if owner:
                 probed = probe_remote_inventory(owner)
                 if probed is not None and probed != self.remote_cache:
-                    self.remote_cache = probed
-                    rc = self._run_full_cycle(
-                        cfg, "休眠唤醒远端变更" if wake_detected else "检测到 GitHub 远端变更", mono,
-                    )
-                    self._persist_state()
-                    return rc
+                    selected = (service.incoming(owner, self.remote_cache, probed)
+                                if service and not backstop and not wake_detected else None)
+                    if selected:
+                        rc = self._receive(cfg, selected)
+                        if rc == 0:
+                            self.remote_cache = probed
+                        self._persist_state()
+                        return 0 if rc == DAEMON_YIELDED_RC else rc
+                    if regular:
+                        self.remote_cache = probed
+                        rc = self._run_full_cycle(
+                            cfg, "休眠唤醒远端变更" if wake_detected else "检测到 GitHub 远端变更", mono,
+                        )
+                        self._persist_state()
+                        return rc
                 if wake_detected:
                     rc = self._run_full_cycle(cfg, "休眠唤醒全量校准", mono)
                     self._persist_state()
                     return rc
-            if (mono - self.last_full_sync_mono) >= FULL_SYNC_BACKSTOP_SEC:
+            if backstop:
                 rc = self._run_full_cycle(cfg, "定时全量兜底校准", mono)
                 self._persist_state()
                 return rc
@@ -1427,6 +1555,9 @@ def run_daemon(*, once: bool = False) -> int:
     engine.last_detail = "守护进程已启动，正在初始化"
     engine._persist_state()
 
+    from codesync import continuity
+
+    service = continuity.Service(session_watcher)
     watcher_ok = session_watcher.start()
     watcher_note = "，已启用 Win+L 锁屏实时监听" if watcher_ok else ""
     log_daemon(f"codesync daemon 启动 (PID {os.getpid()}){watcher_note}")
@@ -1446,7 +1577,15 @@ def run_daemon(*, once: bool = False) -> int:
                 session_watcher.unlocked_event.clear()
             session_watcher.wakeup_event.clear()
 
-            engine.step(session_locked=locked_now, session_unlocked=unlocked_now)
+            try:
+                current_cfg = cfg_mod.load()
+                if service.running and current_cfg != service.cfg:
+                    service.stop()
+                    service = continuity.Service(session_watcher)
+                service.configure(current_cfg)
+            except Exception as exc:
+                log_daemon(f"连续草稿配置暂不可用 ({type(exc).__name__})")
+            engine.step(session_locked=locked_now, session_unlocked=unlocked_now or service.take_rescan())
             try:
                 cfg = cfg_mod.load()
                 sleep_sec = max(1, (cfg.daemon.poll_seconds if cfg.daemon else 15))
@@ -1466,6 +1605,7 @@ def run_daemon(*, once: bool = False) -> int:
                 ):
                     break
     finally:
+        service.stop()
         session_watcher.stop()
         log_daemon("codesync daemon 正常退出")
         lock.release()
@@ -2019,6 +2159,10 @@ def status_daemon() -> int:
     output.info(f"  锁屏快推: {lock_hook_note}")
     output.info(f"  当前进程: {run_str}")
 
+    from codesync import continuity
+    live = continuity.status(pid if running else None)
+    if live:
+        output.info(f"  连续草稿: {live}")
     if state_data:
         active_sync = state_data.get("active_sync")
         if running and active_sync:

@@ -142,6 +142,11 @@ class DaemonConfig:
     archive_on_delete: bool = False
     sync_root_files: bool = True
     notifications: bool = True
+    continuous: bool = False
+    quiet_seconds: int = 5
+    checkpoint_seconds: int = 30
+    linked_worktrees: bool = False
+    session_watch: bool = False
 
 
 @dataclass
@@ -591,6 +596,11 @@ def load() -> Config:
             archive_on_delete=bool(daemon_raw.get("archive_on_delete", False)),
             sync_root_files=bool(daemon_raw.get("sync_root_files", True)),
             notifications=bool(daemon_raw.get("notifications", True)),
+            continuous=daemon_raw.get("continuous") is True,
+            quiet_seconds=_pos_int("quiet_seconds", 5),
+            checkpoint_seconds=_pos_int("checkpoint_seconds", 30),
+            linked_worktrees=daemon_raw.get("linked_worktrees") is True,
+            session_watch=daemon_raw.get("session_watch") is True,
         )
 
     return Config(
@@ -819,6 +829,11 @@ def _to_toml(cfg: Config) -> str:
     if cfg.daemon:
         dm = cfg.daemon
         lines.append("[daemon]")
+        lines.append(f"continuous              = {'true' if dm.continuous else 'false'}")
+        lines.append(f"quiet_seconds           = {dm.quiet_seconds}")
+        lines.append(f"checkpoint_seconds      = {dm.checkpoint_seconds}")
+        lines.append(f"session_watch           = {'true' if dm.session_watch else 'false'}")
+        lines.append(f"linked_worktrees        = {'true' if dm.linked_worktrees else 'false'}")
         lines.append(f"poll_seconds            = {dm.poll_seconds}")
         lines.append(f"debounce_seconds        = {dm.debounce_seconds}")
         lines.append(f"remote_interval_seconds = {dm.remote_interval_seconds}")

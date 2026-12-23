@@ -559,6 +559,23 @@ def scan_repo_signature(
     return (max_mtime, file_count, dir_count, head_mtime, index_mtime)
 
 
+def _verify_repo_markers(roots: list[Path]) -> None:
+    """Reject an unreadable checkout before discovery can mistake it for an orphan.
+
+    On some Python versions Path.exists() reports False on access denial.
+    stat distinguishes a genuinely absent marker from an inconclusive probe.
+    """
+    for root in roots:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name == ".codesync-trash" or not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    (Path(entry.path) / ".git").stat(follow_symlinks=False)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+
+
 def scan_root_signature(code_roots: list[Path], skip_publish: set[str]) -> tuple:
     """Capture top-level loose files and non-repo/orphan directories in `code_roots`."""
     skip_folded = {s.casefold() for s in skip_publish}
@@ -1325,6 +1342,7 @@ class DaemonEngine:
         self.last_local_scan_at = _utc_now_iso()
 
         try:
+            _verify_repo_markers(cfg.code_roots_expanded)
             if session_locked:
                 self.initialized = True
                 log_daemon("检测到屏幕锁定，跳过防抖立即快推本地草稿")
@@ -1346,6 +1364,19 @@ class DaemonEngine:
                 wake_detected=wake_detected,
                 force_full=force_full,
             )
+        except OSError as exc:
+            # Abort this pass. Do not prune baselines, infer a deletion, or
+            # acknowledge pending drafts from an incomplete directory scan.
+            # Recovery goes through the ordinary mutex and full alignment.
+            self.initialized = self.initial_sync_completed = False
+            self.needs_rebaseline_after_yield = False
+            detail = f"文件系统访问未完成，稍后重试 ({type(exc).__name__})"
+            if self.last_detail != detail:
+                log_daemon(detail)
+            self.last_result = "error"
+            self.last_detail = detail
+            self._persist_state()
+            return 2
         finally:
             self.last_step_end_wall = time.time() if now_wall is None else wall
 

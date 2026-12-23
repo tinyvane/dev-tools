@@ -1158,6 +1158,11 @@ argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让�
   `carries_no_file_changes` 的旧版远端快照，按 `remote_wip=None` 处理并在本机干净时删除远端 ref。
 
 
+### 目录不可用和主目录占用（2.42.1）
+
+- A missing directory entry and an inaccessible marker are different. Probe metadata with stat before the background scan. On a filesystem error keep the process alive, report a failed cycle and retry through the regular mutex. Do not infer absence from a failed scan.
+- If the registered development branch is checked out in the primary, leave it open and report a follow-up. Never mark the pending folder as seen until the linked checkout is verified. Unrelated branch and directory collisions still block installation.
+
 ### 连续私有草稿和按项目接收（2.42.0）
 
 - `continuity.Service` 仅在启用 shadow 及 continuous 时运行。原生事件只提供路径提示，

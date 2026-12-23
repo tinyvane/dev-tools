@@ -149,3 +149,29 @@ def test_duplicate_origin_advice_ignores_valid_links_but_not_clones(tmp_path):
     _git(a, "pack-refs", "--all")
     assert linked._cached_layout(a / ".git")
     assert not linked._cached_layout(b / ".git")
+
+
+def test_branch_in_use_in_primary_waits_but_does_not_block_sibling(tmp_path):
+    from codesync import followups
+
+    bare, a, b, ca, cb, link, route = source(tmp_path)
+    more = a.parent / "proj-other"
+    _git(a, "worktree", "add", "-b", "test/other", str(more))
+    linked.reconcile(a, cfg(a), route, [more, link])
+    _git(b, "switch", "-c", "topic/a")
+    (b / "work").write_text("keep")
+    dest = b.parent / link.name
+    followups.clear()
+    try:
+        assert linked.reconcile(b, cfg(b), route, []) == [b.parent / more.name]
+        assert [item.kind for item in followups.drain()] == ["linked-primary"]
+        assert _git(b, "branch", "--show-current").strip() == "topic/a"
+        assert not dest.exists() and (b / "work").read_text() == "keep"
+        assert len(_git(b, "for-each-ref", linked.SEEN).splitlines()) == 1
+        _git(b, "switch", "main")
+        _git(b, "worktree", "add", str(dest), "topic/a")
+        assert linked.reconcile(b, cfg(b), route, [dest, b.parent / more.name]) == []
+        assert len(_git(b, "for-each-ref", linked.SEEN).splitlines()) == 2
+        assert not followups.drain() and (b / "work").read_text() == "keep"
+    finally:
+        followups.clear()

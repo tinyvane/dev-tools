@@ -516,3 +516,55 @@ def test_failed_shadow_flush_reports_failure(tmp_path, monkeypatch):
         daemon.shadow_wip.ShadowRepoOutcome(repo=repo, ok=False, detail="offline")
     ])
     assert daemon.flush_daemon() == 1
+
+
+@pytest.mark.parametrize("stage", ["marker", "discovery", "sync"])
+def test_inaccessible_checkout_retries_without_exiting_or_pruning(tmp_path, monkeypatch, stage):
+    root = tmp_path / "root"
+    project = root / "work"
+    marker = project / ".git"
+    marker.mkdir(parents=True)
+    (marker / "HEAD").write_text("ref: refs/heads/main\n")
+    (project / "edit").write_text("keep")
+    cfg = cfg_mod.Config(
+        code_roots=[str(root)], daemon=cfg_mod.DaemonConfig(notifications=False),
+        submodules=cfg_mod.SubmodulesConfig(recurse=False),
+    )
+    monkeypatch.setattr(cfg_mod, "load", lambda: cfg)
+    monkeypatch.setattr(daemon, "_probe_screen_locked", lambda: None)
+    calls = []
+    monkeypatch.setattr(daemon.sync_mod, "run_sync", lambda **kw: calls.append(True) or 0)
+    engine = daemon.DaemonEngine()
+    assert engine.step() == 0
+    baseline = engine.repo_baselines.copy()
+    key, = baseline
+    engine.repo_last_change[key] = 1.0
+
+    def denied(*a, **kw):
+        raise PermissionError("secret-path")
+
+    with monkeypatch.context() as m:
+        if stage == "marker":
+            original = Path.stat
+
+            def probe(path, *a, **kw):
+                if path == marker:
+                    return denied()
+                return original(path, *a, **kw)
+
+            m.setattr(Path, "stat", probe)
+        elif stage == "discovery":
+            m.setattr(daemon.git_ops, "find_repos", denied)
+        else:
+            m.setattr(daemon.sync_mod, "run_sync", denied)
+        assert engine.step(force_full=stage == "sync") == 2
+        state = daemon.load_daemon_state()
+        assert state["last_result"] == "error" and state["active_sync"] is None
+        assert "PermissionError" in state["last_detail"] and "secret-path" not in state["last_detail"]
+        assert state["pending_repos"] == ["work"] and engine.repo_baselines == baseline
+        assert calls == [True] and not daemon.is_sync_mutex_locked()
+    with daemon.daemon_sync_mutex(1) as acquired:
+        assert acquired and engine.step() == 0 and calls == [True]
+    assert engine.step() == 0 and calls == [True, True]
+    assert daemon.load_daemon_state()["last_result"] == "ok"
+    assert (project / "edit").read_text() == "keep"

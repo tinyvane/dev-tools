@@ -216,6 +216,17 @@ def reconcile(repo: Path, cfg: config.Config, route: wip_store.Route,
                 if not _matches(repo, folder, entry):
                     raise Blocked("同名目录已存在，未覆盖")
             elif receive:
+                if w._current_branch(repo) == entry.branch:
+                    # Another machine has already separated its development
+                    # checkout. Keep this one where it is. Don't acknowledge
+                    # the folder until a future pass sees a real matching link.
+                    from codesync import followups
+                    followups.add(
+                        f"{repo.name} 的开发分支仍在主目录",
+                        "保留当前工作区。请在原会话结束后确认开发目录和主分支。",
+                        [], "linked-primary", identity=str(repo),
+                    )
+                    continue
                 created.append(_install(repo, entry, cfg))
             else:
                 continue

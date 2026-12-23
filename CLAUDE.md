@@ -1158,6 +1158,12 @@ argparse 按 `len()` 而非显示宽度对齐帮助列，中文 metavar 会让�
   `carries_no_file_changes` 的旧版远端快照，按 `remote_wip=None` 处理并在本机干净时删除远端 ref。
 
 
+### 正式推送后的接续和手工提交保护（2.43.0）
+
+- A known private draft can match its exact, single-parent upstream successor. Check the ledger, parent, worktree and index. Preserve independent staged content. Recheck the tracking refs and origin before the fast-forward. Use the fetched commit ID. A receive-only pass never retires or writes remote refs.
+- Before publishing a child on a new base, check the actual remote branch, ancestry of the prior draft, and the private lease. A cached tracking branch alone does not prove publication.
+- Use `shadow_skip` for shadow reconciliation, checkpointing, linked worktrees and flush. Keep the complete skip list for formal auto-commit. An explicit private draft opt-in must never change that list.
+
 ### 并发登记（2.42.2）
 
 After an uncertain private manifest push, re-read the private namespace without repeating the write. Confirm every proposed entry against the registered project, folder, branch, anchor and reciprocal link before acknowledging any of them. Use the actual remote commit IDs. A failed identity or visibility check must never enter this recovery path.

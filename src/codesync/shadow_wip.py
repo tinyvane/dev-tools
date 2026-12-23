@@ -840,6 +840,23 @@ def _save_local_backup_ref(repo: Path, wip_oid: str) -> bool:
     return not proc.run(["git", "-C", str(repo), "update-ref", ref, wip_oid], timeout=proc.T_QUICK).returncode
 
 
+def published_exactly(repo: Path, draft: WipSnapshot, tip: str) -> bool:
+    """A single published commit covers the draft, including its index state.
+
+    An unrelated advance or an intermediate staged version is not evidence
+    that the other writer finished. The caller must also verify the draft
+    against its local ledger and obtain the tip from the actual remote.
+    """
+    if not tip or tip == draft.base_head or not draft.base_head:
+        return False
+    parents = proc.run(["git", "-C", str(repo), "rev-list", "--parents", "-1", tip],
+                       timeout=proc.T_QUICK)
+    if parents.returncode or parents.stdout.split() != [tip, draft.base_head]:
+        return False
+    return (_rev_parse(repo, tip + "^{tree}") == draft.worktree_tree
+            and draft.index_tree in (draft.worktree_tree, _rev_parse(repo, draft.base_head + "^{tree}")))
+
+
 def _same_content(a: WorktreeInspection, b: WorktreeInspection) -> bool:
     # A newly created empty directory does not change the user's files.
     return (a.ok and b.ok and a.branch == b.branch and a.head_oid == b.head_oid
@@ -1258,24 +1275,41 @@ def sync_repo_shadow(
     ) or insp.oversized):
         return ShadowRepoOutcome(repo=repo, ok=False, detail="本地修改未稳定或无法完整传输，保留现场")
 
+    covered_by_tip = False
     if do_pull:
         remote_branch_oid = _rev_parse(repo, f"refs/remotes/origin/{branch}")
+        # The source may have slept immediately after pushing its commit.
+        # Never consume an unknown snapshot, independent edit or staged delta.
+        covered_by_tip = bool(
+            remote_wip and remote_wip.oid == prev_wip_oid and remote_branch_oid
+            and not insp.oversized and (is_clean or is_synced_draft)
+            and insp.head_oid in (remote_branch_oid, remote_wip.base_head)
+            and published_exactly(repo, remote_wip, remote_branch_oid)
+        )
         if remote_branch_oid and insp.head_oid and remote_branch_oid != insp.head_oid:
             local_is_behind_only = _is_ancestor(repo, insp.head_oid, remote_branch_oid)
             remote_is_behind_only = _is_ancestor(repo, remote_branch_oid, insp.head_oid)
 
             if safe_resume and (not local_is_behind_only or is_unsynced_local):
                 return review("本机有独立修改或分支分叉，需要复核")
+            if (safe_resume and remote_wip and remote_wip.base_head != remote_branch_oid
+                    and not covered_by_tip):
+                return review("远端草稿基线不同，未确认是否已收尾")
             if not remote_is_behind_only and not is_clean:
                 # A formal commit on another machine is not proof that it
                 # contains an outstanding draft. Never autostash dirty work.
                 if is_unsynced_local:
                     return preserve_conflict()
-                if not (local_is_behind_only and remote_wip and remote_wip.oid != prev_wip_oid
-                        and remote_wip.base_head == remote_branch_oid):
+                if not covered_by_tip and not (
+                    local_is_behind_only and remote_wip and remote_wip.oid != prev_wip_oid
+                    and remote_wip.base_head == remote_branch_oid
+                ):
                     return review("远端正式提交前进，仍有未收尾草稿，已保留双方版本")
-            if not _same_content(insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)):
-                return ShadowRepoOutcome(repo=repo, ok=False, detail="拉取期间本地工作区变化，已停止对齐")
+            if (not _same_content(insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False))
+                    or _rev_parse(repo, f"refs/remotes/origin/{branch}") != remote_branch_oid
+                    or (covered_by_tip and _rev_parse(repo, rem_wip_ref) != expected)
+                    or git_ops.origin_url(repo) != origin):
+                return ShadowRepoOutcome(repo=repo, ok=False, detail="拉取期间本地工作区或远端记录变化，已停止对齐")
             if local_is_behind_only:
                 # Remote branch moved forward!
                 if is_synced_draft:
@@ -1288,7 +1322,7 @@ def sync_repo_shadow(
                         return ShadowRepoOutcome(repo=repo, ok=False, detail="本地草稿已变化，保留现场")
                 if is_clean:
                     ff = proc.run(
-                        ["git", "-C", str(repo), "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", f"refs/remotes/origin/{branch}"],
+                        ["git", "-C", str(repo), "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", remote_branch_oid],
                         timeout=proc.T_LOCAL,
                     )
                     if ff.returncode != 0:
@@ -1374,7 +1408,9 @@ def sync_repo_shadow(
                 not remote_wip or remote_wip.base_head != insp.head_oid
                 or remote_wip.worktree_tree != insp.worktree_tree_oid
                 or remote_wip.index_tree != insp.index_tree_oid
-        )) or (is_clean and remote_wip is not None) or (not remote_branch_oid and not (repo / ".git").is_file()):
+        )) or (is_clean and remote_wip is not None and not (
+            covered_by_tip and insp.head_oid == remote_branch_oid and insp.head_tree_oid == remote_wip.worktree_tree
+        )) or (not remote_branch_oid and not (repo / ".git").is_file()):
             return ShadowRepoOutcome(repo=repo, ok=False, detail="当前草稿或正式版本尚未确认，保留本机内容")
 
     # 3. Push formal branch commits (if ahead) and publish/clean Shadow WIP ref.
@@ -1450,15 +1486,7 @@ def parallel_shadow_sync(
     """Run Shadow WIP sync across repositories in parallel with retry on transient error."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    skipped = set(skip_names or ())
-    if skipped:
-        for p in pull_repos:
-            if (p / ".git").is_file():
-                try:
-                    if common_dir(p).parent.name in skipped:
-                        skipped.add(p.name)
-                except (OSError, ValueError):
-                    skipped.add(p.name)
+    skipped = git_ops.excluded_checkouts(pull_repos, skip_names or set())
     total = len(pull_repos)
     if total == 0:
         output.detail("(无 repo 可操作)")

@@ -42,6 +42,7 @@ def receive(cfg: config.Config, cwd: Path) -> dict[str, Any]:
             return {"state": "changed"}
         # Do not call the global foreground completion hook. Only this checkout
         # was inspected; the daemon must not discard other pending edits.
+        old_head = w._rev_parse(repo, "HEAD")
         result = w.sync_repo_shadow(repo, safe_resume=True,
                                     exclude_nested=continuity.exclusions(repo, cfg))
         if result.conflict:
@@ -54,7 +55,7 @@ def receive(cfg: config.Config, cwd: Path) -> dict[str, Any]:
         return {
             **continuity.observation("clean" if scan.is_clean else "saved", scan, result.draft,
                                      result.project_key, result.source_key),
-            "received": result.hydrated, "project": repo.name,
+            "received": result.hydrated, "advanced": old_head != scan.head_oid, "project": repo.name,
         }
 
 
@@ -81,6 +82,8 @@ def run(*, machine: bool = False) -> int:
     elif state in messages:
         output.warn(messages[state])
     else:
-        action = "已接收私有草稿" if data["received"] else "已核对远端版本"
+        action = "已接收私有草稿" if data["received"] else (
+            "已接续正式提交" if data.get("advanced") else "已核对远端版本"
+        )
         output.good(f"{data['project']} · {data['branch']} · {data['head'][:10]} · {action}")
     return 0 if state in {"saved", "clean"} else 1

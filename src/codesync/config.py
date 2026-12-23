@@ -56,6 +56,20 @@ class CommitConfig:
     enabled: bool = True
     skip: list[str] = field(default_factory=lambda: ["dev-tools"])
     mode: str = "shadow"
+    # An explicit subset of skip. Formal auto-commit always sees the original
+    # exclusions, even with --commit or after changing modes.
+    private_drafts: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        names = self.private_drafts
+        if (not isinstance(names, list)
+                or any(not isinstance(n, str) or not n.strip() or n not in self.skip for n in names)
+                or len(set(names)) != len(names)):
+            raise ValueError("[commit].private_drafts 只能列出 skip 中不重复的项目目录名")
+
+    @property
+    def shadow_skip(self) -> set[str]:
+        return set(self.skip).difference(self.private_drafts) if self.mode == "shadow" else set(self.skip)
 
 
 @dataclass
@@ -309,6 +323,7 @@ code_roots = [
 # [commit]
 # enabled = true
 # skip    = ["dev-tools"]
+# private_drafts = []  # opt in skipped names for shadow drafts only
 
 # Optional: replay local, not-yet-pushed commits on the remote tip during pull.
 # Default ON; false restores the v2.20.0 --ff-only behavior.
@@ -484,6 +499,7 @@ def load() -> Config:
             enabled=bool(commit_raw.get("enabled", True)),
             skip=list(skip_val) if skip_val is not None else ["dev-tools"],
             mode=raw_mode,
+            private_drafts=commit_raw.get("private_drafts", []),
         )
 
     # [pull]: absent → defaults (rebase=True). False restores the pre-v2.22
@@ -765,6 +781,9 @@ def _to_toml(cfg: Config) -> str:
         lines.append(f"mode    = {_toml_str(c.mode)}")
         commit_skip_str = ", ".join(_toml_str(s) for s in c.skip)
         lines.append(f"skip    = [{commit_skip_str}]")
+        if c.private_drafts:
+            names = ", ".join(_toml_str(s) for s in c.private_drafts)
+            lines.append(f"private_drafts = [{names}]")
         lines.append("")
 
     if cfg.pull:

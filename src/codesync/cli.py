@@ -384,7 +384,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     scope.add_argument(
         "--no-commit", action="store_true",
-        help="不同步未提交工作区草稿，也不自动生成提交（[commit].skip 始终跳过）",
+        help="本次不交换工作区草稿，也不自动生成提交",
     )
     scope.add_argument(
         "--commit", action="store_true",
@@ -433,7 +433,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p_op = sub.add_parser(name, help=blurb, description=description)
         p_op.add_argument(
             "--no-commit", action="store_true",
-            help="不同步未提交工作区草稿，也不自动生成提交（[commit].skip 始终跳过）",
+            help="本次不交换工作区草稿，也不自动生成提交",
         )
         p_op.add_argument(
             "--commit", action="store_true",

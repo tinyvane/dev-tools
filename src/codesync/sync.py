@@ -456,7 +456,7 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
     #    `refs/codesync/wip/*` without advancing `HEAD` or polluting branch logs.
     #    `--commit` or `[commit].mode = "commit"` uses legacy `chore: auto-commit`.
     commit_enabled = (cfg.commit is None) or cfg.commit.enabled
-    skip_names = set(cfg.commit.skip) if cfg.commit else {"dev-tools"}
+    skip_names = git_ops.excluded_checkouts(push_repos, set(cfg.commit.skip) if cfg.commit else {"dev-tools"})
     auto_commit_enabled = not no_commit and commit_enabled
     configured_mode = cfg.commit.mode if cfg.commit else "shadow"
     use_shadow_wip = auto_commit_enabled and not force_commit and configured_mode == "shadow"
@@ -477,7 +477,7 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
             pull_repos,
             set(push_repos),
             max_workers=resolved_net_workers,
-            skip_names=skip_names,
+            skip_names=cfg.commit.shadow_skip if cfg.commit else skip_names,
             do_pull=not no_pull,
             do_push=do_push,
             rebase=pull_cfg.rebase,

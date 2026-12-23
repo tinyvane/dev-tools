@@ -65,7 +65,7 @@ class Entry:
     def validate(self, repo: Path, route: wip_store.Route, cfg: config.Config) -> None:
         if not all(isinstance(x, str) for x in asdict(self).values()):
             raise Blocked("登记字段无效")
-        skip = {name.casefold() for name in (cfg.commit or config.CommitConfig()).skip}
+        skip = {name.casefold() for name in (cfg.commit or config.CommitConfig()).shadow_skip}
         if (self.project != _scope(route) or self.primary != repo.name
                 or not safe_name(self.primary) or not safe_name(self.folder)
                 or self.folder.casefold() in skip | {self.primary.casefold()}

@@ -1209,6 +1209,25 @@ def _find_oversize_files(repo: Path, *, skip_rel_dirs: set[str] | None = None) -
     return sorted(oversize)
 
 
+def excluded_checkouts(repos: list[Path], skip_names: set[str]) -> set[str]:
+    """Apply primary directory exclusions to its linked checkouts as well."""
+    from codesync import shadow_wip
+
+    excluded = set(skip_names)
+    if not excluded:
+        return excluded
+    names = {n.casefold() for n in skip_names}
+    for p in repos:
+        try:
+            if p.name.casefold() in names or (
+                (p / ".git").is_file() and shadow_wip.common_dir(p).parent.name.casefold() in names
+            ):
+                excluded.add(p.name)
+        except (OSError, RuntimeError, ValueError):
+            excluded.add(p.name)
+    return excluded
+
+
 def auto_commit_dirty(repos: list[Path], skip_names: set[str], *, max_workers: int = 8,
                       exclude_map: dict[Path, set[str]] | None = None) -> list[str]:
     """`git add -A` + commit every dirty repo (clean repos and skip_names skipped).
@@ -1225,6 +1244,7 @@ def auto_commit_dirty(repos: list[Path], skip_names: set[str], *, max_workers: i
     perpetually dirty/conflicting across machines (there's no .gitmodules to
     resolve an embedded repo's pointer).
     """
+    skip_names = excluded_checkouts(repos, skip_names)
     targets = [r for r in repos if r.name not in skip_names]
     if not targets:
         output.detail("(无 repo 需要 auto-commit)")

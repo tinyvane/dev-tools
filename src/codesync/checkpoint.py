@@ -115,6 +115,24 @@ def _backup_conflict(item: Capture, route: wip_store.Route) -> str:
     return "conflict"
 
 
+def _published(item: Capture, remote: w.WipSnapshot, route: wip_store.Route) -> bool:
+    """Require a fresh, exact upstream branch match, never a stale tracking ref."""
+    repo, head = item.repo, item.inspection.head_oid
+    if (remote.oid != item.previous or not w.published_exactly(repo, remote, head)
+            or not route.matches_source(repo)):
+        return False
+    ref = "refs/heads/" + item.branch
+    result = proc.run(["git", "-C", str(repo), "-c", "http.followRedirects=false",
+                       "ls-remote", "--refs", "origin", ref], timeout=proc.T_NET)
+    if result.returncode:
+        raise Deferred("暂时无法核实正式分支")
+    if (not route.matches_source(repo) or w._current_branch(repo) != item.branch
+            or w._rev_parse(repo, "HEAD") != head or git_ops.in_progress_operation(repo) is not None
+            or w.has_active_index_lock(repo)):
+        raise Deferred("核验正式提交期间项目已变化")
+    return result.stdout.strip() == head + "\t" + ref
+
+
 def publish(item: Capture, inventory: wip_store.Inventory) -> tuple[str, str]:
     """Return status and the exact confirmed private object, never a stale guess."""
     repo = item.repo
@@ -146,7 +164,9 @@ def publish(item: Capture, inventory: wip_store.Inventory) -> tuple[str, str]:
         if not item.snapshot:
             # Clean after a checkout/commit/revert is ambiguous. Let regular
             # reconciliation decide whether to retire a known remote draft.
-            return ("review", "") if remote else ("clean", "")
+            if remote and not _published(item, remote, route):
+                return "review", ""
+            return "clean", ""
         if expected != item.previous:
             if item.previous:
                 old = w.read_wip_commit(repo, item.previous)
@@ -154,7 +174,11 @@ def publish(item: Capture, inventory: wip_store.Inventory) -> tuple[str, str]:
                     return "incoming", ""
             return _backup_conflict(item, route), ""
         if remote and remote.base_head != item.inspection.head_oid:
-            return _backup_conflict(item, route), ""
+            # A continuation on a newly published base must retain the old
+            # snapshot as an ancestor. The push itself still uses its lease.
+            if (not w._is_ancestor(repo, remote.oid, item.snapshot.oid)
+                    or not _published(item, remote, route)):
+                return _backup_conflict(item, route), ""
         route.push(repo, remote_ref, item.snapshot.oid, expected=expected)
         _pin(repo, local_ref, item.snapshot.oid, expected)
         _ack(item, item.snapshot)
@@ -175,7 +199,7 @@ def managed(cfg: config.Config, repo: Path) -> bool:
         roots = [root.resolve(strict=True) for root in cfg.code_roots_expanded]
         if roots.count(repo.resolve(strict=True).parent) != 1:
             return False
-        skipped = {name.casefold() for name in commit.skip}
+        skipped = {name.casefold() for name in commit.shadow_skip}
         if repo.name.casefold() in skipped:
             return False
         if (repo / ".git").is_file():

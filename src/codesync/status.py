@@ -663,7 +663,7 @@ def _resolution_notes(
             notes.append("需人工：这是第三方 pull-only 仓库，只拉取，不替你提交或推送本地改动。")
         elif repo in context.wip_synced_repos:
             notes.append(
-                "草稿已同步：已通过影子快照（refs/codesync/wip）同步到远端，保留本地未提交编辑现场；"
+                "草稿已同步：已通过影子快照同步到草稿仓库，保留本地未提交编辑现场；"
                 "功能完成后再手动 git commit。"
             )
         elif skipped:

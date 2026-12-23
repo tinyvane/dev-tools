@@ -1082,6 +1082,7 @@ class DaemonEngine:
                 skip_commit = set(commit_cfg.skip)
 
                 aborted = False
+                failed = False
                 with _abortable_background_sync():
                     try:
                         if commit_cfg.enabled and commit_cfg.mode == "shadow":
@@ -1095,6 +1096,7 @@ class DaemonEngine:
                                 rebase=pull_cfg.rebase,
                                 exclude_map=exclude_map,
                             )
+                            failed = any(not o.ok for o in outcomes)
                             aborted = any(o.yielded for o in outcomes) or should_abort_background_sync()
                         else:
                             if commit_cfg.enabled and not should_abort_background_sync():
@@ -1118,6 +1120,13 @@ class DaemonEngine:
                 drained = followups.drain()
                 daemon_cfg = cfg.daemon or cfg_mod.DaemonConfig()
                 self._notify_followups(drained, enabled=daemon_cfg.notifications)
+                if failed:
+                    self.last_result = "error"
+                    self.last_detail = "草稿同步未完成，保留本地改动，稍后重试"
+                    log_daemon(self.last_detail)
+                    for k in settled_keys:
+                        self.repo_last_change[k] = now_mono
+                    return 1
                 for k in settled_keys:
                     self.repo_last_change.pop(k, None)
                 self._refresh_baselines(cfg)
@@ -1539,7 +1548,7 @@ def flush_daemon(*, quiet: bool = False) -> int:
                     )
                 ]
                 if dirty_or_tracked:
-                    shadow_wip.parallel_shadow_sync(
+                    outcomes = shadow_wip.parallel_shadow_sync(
                         dirty_or_tracked,
                         set(dirty_or_tracked),
                         max_workers=net_workers,
@@ -1548,6 +1557,9 @@ def flush_daemon(*, quiet: bool = False) -> int:
                         do_push=True,
                         exclude_map=exclude_map,
                     )
+                    if any(not o.ok for o in outcomes):
+                        log_daemon("daemon flush 未完成，草稿仍在本机")
+                        return 1
             else:
                 if commit_cfg.enabled and writable_repos:
                     git_ops.auto_commit_dirty(

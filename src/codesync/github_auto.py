@@ -21,6 +21,7 @@ from codesync import (
     root_files,
     state as state_mod,
     trash as trash_mod,
+    wip_store,
 )
 from codesync.config import AutoCloneConfig
 from codesync.remote_url import parse_github_remote
@@ -595,6 +596,7 @@ def run(ac: AutoCloneConfig, code_roots: list[Path], *, push: bool,
     raw_parsed = _gh_repo_list(ac.owner)
     internal_repos = {
         journal.JOURNAL_REPO.casefold(),
+        wip_store.VAULT,
         root_files.ROOT_FILES_REPO.casefold(),
     }
     if remote_inventory_out is not None:

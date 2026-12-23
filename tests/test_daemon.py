@@ -501,3 +501,18 @@ def _set_event():
     ev = threading.Event()
     ev.set()
     return ev
+
+
+def test_failed_shadow_flush_reports_failure(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    repo = root / "app"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "file").write_text("pending")
+    cfg = cfg_mod.Config(code_roots=[str(root)], commit=cfg_mod.CommitConfig(mode="shadow"))
+    monkeypatch.setattr(cfg_mod, "load", lambda: cfg)
+    monkeypatch.setattr("codesync.updater.enforce_up_to_date", lambda *a, **k: True)
+    monkeypatch.setattr(daemon.shadow_wip, "parallel_shadow_sync", lambda *a, **k: [
+        daemon.shadow_wip.ShadowRepoOutcome(repo=repo, ok=False, detail="offline")
+    ])
+    assert daemon.flush_daemon() == 1

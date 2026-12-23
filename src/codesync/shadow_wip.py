@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from codesync import followups, git_ops, output, paths, proc, reserved_names
+from codesync import followups, git_ops, output, paths, proc, reserved_names, wip_store
 
 WIP_SCHEMA = 1
 WIP_MARKER = "codesync-wip-v1"
@@ -943,6 +943,7 @@ def sync_repo_shadow(
     skip_wip: bool = False,
     rebase: bool = True,
     exclude_nested: set[str] | None = None,
+    inventory: wip_store.Inventory | None = None,
 ) -> ShadowRepoOutcome:
     """Full single-repo reconciliation in Shadow WIP mode (`pull` + `wip` + `push`)."""
     if git_ops.in_progress_operation(repo) is not None:
@@ -965,7 +966,13 @@ def sync_repo_shadow(
             repo=repo, ok=False, detail="处于 detached HEAD 状态，已跳过同步",
         )
 
-    if skip_wip:
+    if do_push and pushable:
+        try:
+            wip_store.guard_formal_push(repo)
+        except wip_store.Unavailable as exc:
+            return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
+
+    if skip_wip or not pushable:
         if do_pull:
             pull_res = git_ops._run_one(repo, "pull", rebase=rebase)
             if not pull_res.ok:
@@ -1000,20 +1007,36 @@ def sync_repo_shadow(
     )
     prev_wip = read_wip_commit(repo, prev_wip_oid) if prev_wip_oid else None
 
-    # 1. Fetch formal branches + hidden WIP refs in one network round-trip.
-    if do_pull:
-        fetch = proc.run(
-            [
-                "git", "-C", str(repo), "fetch", "--prune", "--quiet", "origin",
-                "+refs/heads/*:refs/remotes/origin/*",
-                f"+{REMOTE_WIP_PREFIX}*:{LOCAL_REMOTE_WIP_PREFIX}*",
-            ],
-            timeout=proc.T_NET_LONG,
-        )
-        if fetch.returncode != 0:
-            err = git_ops._short_err(fetch.stderr or "", fetch.stdout or "")
-            return ShadowRepoOutcome(repo=repo, ok=False, detail=err or "git fetch 失败")
+    # Resolve and fetch before changing any local files. A failed lookup or
+    # failed fetch must never make a stale local ref look authoritative.
+    if not do_pull and not do_push:
+        return outcome
+    try:
+        route = (inventory or wip_store.Inventory()).resolve(origin)
+        heads = "+refs/heads/*:refs/remotes/origin/*"
+        drafts = f"+{route.ref(REMOTE_WIP_PREFIX)}*:{LOCAL_REMOTE_WIP_PREFIX}*"
+        if do_pull and route.separate:
+            route.fetch(repo, drafts)
+            fetch = proc.run(
+                ["git", "-C", str(repo), "fetch", "--quiet", "--prune", "origin", heads],
+                timeout=proc.T_NET_LONG,
+            )
+            if fetch.returncode:
+                return ShadowRepoOutcome(repo=repo, ok=False, detail="正式分支拉取失败")
+        elif do_pull:
+            route.fetch(repo, heads, drafts)
+        elif not is_clean:
+            route.fetch(repo, drafts)
+    except wip_store.Unavailable as exc:
+        return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
 
+    rem_wip_ref = local_remote_wip_ref(branch)
+    expected = _rev_parse(repo, rem_wip_ref) or ""
+    remote_wip = read_wip_commit(repo, expected) if expected else None
+    if expected and (not remote_wip or remote_wip.branch != branch):
+        return ShadowRepoOutcome(repo=repo, ok=False, detail="远端草稿格式或分支异常，已停止同步")
+
+    if do_pull:
         remote_branch_oid = _rev_parse(repo, f"refs/remotes/origin/{branch}")
         if remote_branch_oid and insp.head_oid and remote_branch_oid != insp.head_oid:
             local_is_behind_only = _is_ancestor(repo, insp.head_oid, remote_branch_oid)
@@ -1059,19 +1082,6 @@ def sync_repo_shadow(
             is_unsynced_local = (not is_clean) and (not is_synced_draft)
 
     # 2. Reconcile remote Shadow WIP snapshot for current branch.
-    if not do_pull and do_push and pushable and not is_clean:
-        # Push-only / daemon flush: still probe remote WIP refs so we never
-        # overwrite another machine's newer draft without conflict detection.
-        proc.run(
-            [
-                "git", "-C", str(repo), "fetch", "--prune", "--quiet", "origin",
-                f"+{REMOTE_WIP_PREFIX}*:{LOCAL_REMOTE_WIP_PREFIX}*",
-            ],
-            timeout=proc.T_NET_LONG,
-        )
-
-    rem_wip_ref = local_remote_wip_ref(branch)
-    remote_wip = read_wip_commit(repo, rem_wip_ref)
     should_delete_remote_wip = False
     if (
         remote_wip is not None
@@ -1083,44 +1093,42 @@ def sync_repo_shadow(
         remote_wip = None
         should_delete_remote_wip = True
 
-    if not do_pull and do_push and pushable and remote_wip is not None and not is_clean:
-        known_oids = {
-            ledger.get("last_published_wip_oid"),
-            ledger.get("last_applied_wip_oid"),
-        }
-        if remote_wip.oid not in known_oids and is_unsynced_local:
-            outcome.conflict = True
+    def preserve_conflict() -> ShadowRepoOutcome:
+        outcome.conflict = True
+        if do_push and pushable:
             local_snap = create_wip_commit(repo, insp, parent_wip_oid=prev_wip_oid)
-            host_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname()).strip("-") or "host"
-            conflict_ref = f"{CONFLICT_WIP_PREFIX}{host_slug}-{branch_wip_key(branch)}"
-            if local_snap:
-                proc.run(
-                    ["git", "-C", str(repo), "push", "--quiet", "origin", f"+{local_snap.oid}:{conflict_ref}"],
-                    timeout=proc.T_NET_LONG,
-                )
-            followups.add(
-                f"{repo.name} 存在跨机未提交草稿冲突（两边均已安全保留）",
-                f"远端存在来自 {remote_wip.machine or '另一台电脑'} 的未提交草稿，"
-                "而本机同时也有尚未同步的本地修改；请运行 codesync sync 对齐。",
-                [
-                    f'git -C "{repo}" status --short --branch',
-                    f'git -C "{repo}" diff {rem_wip_ref}',
-                ],
-                "wip-conflict",
-                identity=str(repo),
-            )
-            return outcome
+            if not local_snap:
+                return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail="冲突快照创建失败")
+            host = re.sub(r"[^A-Za-z0-9_-]+", "-", socket.gethostname()).strip("-") or "host"
+            ref = f"{CONFLICT_WIP_PREFIX}{host}-{branch_wip_key(branch)}-{local_snap.oid}"
+            try:
+                route.push(repo, ref, local_snap.oid, expected="")
+            except wip_store.Unavailable as exc:
+                return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail=str(exc))
+        followups.add(
+            f"{repo.name} 存在跨机未提交草稿冲突",
+            "远端与本机均有修改，未覆盖工作区。请对比后手动合并。",
+            [f'git -C "{repo}" status --short --branch', f'git -C "{repo}" diff {rem_wip_ref}'],
+            "wip-conflict", identity=str(repo),
+        )
+        return outcome
+
+    known_oids = {ledger.get("last_published_wip_oid"), ledger.get("last_applied_wip_oid")}
+    if not do_pull and remote_wip and not is_clean and remote_wip.oid not in known_oids:
+        if is_unsynced_local:
+            return preserve_conflict()
+        # Flush must not republish a previously synced draft over a newer one.
+        return outcome
 
     if do_pull and remote_wip is not None:
         if remote_wip.base_head and insp.head_oid and remote_wip.base_head != insp.head_oid:
-            if _is_ancestor(repo, remote_wip.base_head, insp.head_oid):
-                # Formal commit has superseded this older WIP snapshot.
+            if remote_wip.oid in known_oids and _is_ancestor(repo, remote_wip.base_head, insp.head_oid):
                 should_delete_remote_wip = True
+            elif not is_clean:
+                # A different base does not prove this machine incorporated
+                # another writer's draft. Never retire an unseen snapshot.
+                return preserve_conflict()
         elif remote_wip.base_head == insp.head_oid:
-            known_oids = {
-                ledger.get("last_published_wip_oid"),
-                ledger.get("last_applied_wip_oid"),
-            }
             if remote_wip.oid in known_oids:
                 if is_clean:
                     # This machine already had this WIP and user deliberately cleaned/reverted it!
@@ -1150,28 +1158,7 @@ def sync_repo_shadow(
                     is_synced_draft = not is_clean
                     is_unsynced_local = False
                 else:
-                    # Both machines have unsynced offline draft edits -> preserve both!
-                    outcome.conflict = True
-                    local_snap = create_wip_commit(repo, insp, parent_wip_oid=prev_wip_oid)
-                    host_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname()).strip("-") or "host"
-                    conflict_ref = f"{CONFLICT_WIP_PREFIX}{host_slug}-{branch_wip_key(branch)}"
-                    if local_snap and do_push and pushable:
-                        proc.run(
-                            ["git", "-C", str(repo), "push", "--quiet", "origin", f"+{local_snap.oid}:{conflict_ref}"],
-                            timeout=proc.T_NET_LONG,
-                        )
-                    followups.add(
-                        f"{repo.name} 存在跨机未提交草稿冲突（两边均已安全保留）",
-                        f"远端存在来自 {remote_wip.machine or '另一台电脑'} 的未提交草稿，"
-                        "而本机同时也有尚未同步的本地修改；codesync 未覆盖任何文件。",
-                        [
-                            f'git -C "{repo}" status --short --branch',
-                            f'git -C "{repo}" diff {rem_wip_ref}',
-                        ],
-                        "wip-conflict",
-                        identity=str(repo),
-                    )
-                    return outcome
+                    return preserve_conflict()
 
     # 3. Push formal branch commits (if ahead) and publish/clean Shadow WIP ref.
     if do_push and pushable:
@@ -1180,17 +1167,16 @@ def sync_repo_shadow(
             return ShadowRepoOutcome(repo=repo, ok=False, detail=push_res.detail)
 
         if should_delete_remote_wip and is_clean:
-            del_res = proc.run(
-                ["git", "-C", str(repo), "push", "--quiet", "origin", f":{remote_wip_ref(branch)}"],
-                timeout=proc.T_NET_LONG,
-            )
-            if del_res.returncode == 0:
-                proc.run(["git", "-C", str(repo), "update-ref", "-d", rem_wip_ref], timeout=proc.T_QUICK)
-                outcome.cleared_remote_wip = True
+            try:
+                route.push(repo, remote_wip_ref(branch), "", expected=expected)
+            except wip_store.Unavailable as exc:
+                return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
+            proc.run(["git", "-C", str(repo), "update-ref", "-d", rem_wip_ref, expected], timeout=proc.T_QUICK)
+            outcome.cleared_remote_wip = True
 
-                def clear_ledger(st: dict) -> None:
-                    st["Entries"].pop(key, None)
-                update_wip_state(clear_ledger)
+            def clear_ledger(st: dict) -> None:
+                st["Entries"].pop(key, None)
+            update_wip_state(clear_ledger)
         elif not is_clean and not outcome.conflict:
             need_publish = (
                 is_unsynced_local
@@ -1202,16 +1188,10 @@ def sync_repo_shadow(
                 snap = create_wip_commit(repo, insp, parent_wip_oid=parent_oid)
                 if snap is None:
                     return ShadowRepoOutcome(repo=repo, ok=False, detail="创建影子快照失败")
-                p_wip = proc.run(
-                    [
-                        "git", "-C", str(repo), "push", "--quiet", "origin",
-                        f"+{snap.oid}:{remote_wip_ref(branch)}",
-                    ],
-                    timeout=proc.T_NET_LONG,
-                )
-                if p_wip.returncode != 0:
-                    err = git_ops._short_err(p_wip.stderr or "", p_wip.stdout or "")
-                    return ShadowRepoOutcome(repo=repo, ok=False, detail=err or "推送影子快照失败")
+                try:
+                    route.push(repo, remote_wip_ref(branch), snap.oid, expected=expected)
+                except wip_store.Unavailable as exc:
+                    return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
                 proc.run(["git", "-C", str(repo), "update-ref", rem_wip_ref, snap.oid], timeout=proc.T_QUICK)
                 outcome.published_wip = True
 
@@ -1256,6 +1236,8 @@ def parallel_shadow_sync(
     outcomes: list[ShadowRepoOutcome] = []
     lock = threading.Lock()
 
+    inventory = wip_store.Inventory()
+
     def run_single(repo: Path) -> ShadowRepoOutcome:
         from codesync import daemon as daemon_mod
         if daemon_mod.should_abort_background_sync():
@@ -1266,6 +1248,7 @@ def parallel_shadow_sync(
             do_push=do_push,
             pushable=(repo in pushable_set),
             skip_wip=(repo.name in skipped),
+            inventory=inventory,
             rebase=rebase,
             exclude_nested=(exclude_map or {}).get(repo),
         )

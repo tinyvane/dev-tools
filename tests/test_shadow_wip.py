@@ -328,3 +328,75 @@ def test_legacy_empty_dir_only_remote_snapshot_is_retired_not_hydrated(
         assert out.ok and not out.hydrated and not out.conflict and out.cleared_remote_wip
         assert not (home / "pyEverything3-temp").exists()
     assert _git(bare, "for-each-ref", "refs/codesync/wip/").strip() == ""
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_public_draft_uses_only_separate_store(tmp_path, monkeypatch, flush):
+    from codesync import wip_store
+
+    bare, office, home, office_cfg, home_cfg = _setup_two_machines(tmp_path)
+    vault = tmp_path / "private.git"
+    _git(bare, "init", "--bare", str(vault))
+    route = wip_store.Route(str(vault), source_id=82)
+    monkeypatch.setattr(wip_store.Inventory, "resolve", lambda self, url: route)
+    ref = route.ref(shadow_wip.remote_wip_ref("main"))
+    original = _git(bare, "show-ref")
+    (office / "edited.py").write_text("secret draft\n")
+    with _as_machine(monkeypatch, office_cfg, "office"):
+        assert shadow_wip.sync_repo_shadow(office, do_pull=not flush).published_wip
+    oid = _git(vault, "rev-parse", ref).strip()
+    assert _git(vault, "show", oid + ":edited.py").strip() == "secret draft"
+    with _as_machine(monkeypatch, home_cfg, "home"):
+        assert shadow_wip.sync_repo_shadow(home).hydrated
+        (home / "edited.py").write_text("updated draft\n")
+        assert shadow_wip.sync_repo_shadow(home).published_wip
+    newer = _git(vault, "rev-parse", ref).strip()
+    with _as_machine(monkeypatch, office_cfg, "office"):
+        assert not shadow_wip.sync_repo_shadow(office, do_pull=False).published_wip
+        assert _git(vault, "rev-parse", ref).strip() == newer
+        (office / "edited.py").write_text("offline\n")
+        out = shadow_wip.sync_repo_shadow(office, do_pull=not flush)
+        assert out.ok and out.conflict
+        assert _git(vault, "for-each-ref", "refs/codesync/private/82/wip-conflict")
+    with pytest.raises(wip_store.Unavailable):
+        route.push(office, shadow_wip.remote_wip_ref("main"), "", expected=oid)
+    assert _git(vault, "rev-parse", ref).strip() == newer
+    with _as_machine(monkeypatch, home_cfg, "home"):
+        _git(home, "checkout", "--", "edited.py")
+        assert shadow_wip.sync_repo_shadow(home).cleared_remote_wip
+    assert not _git(vault, "for-each-ref", ref)
+    assert _git(bare, "show-ref") == original
+
+
+def test_private_fetch_failure_blocks_flush_and_pull(tmp_path, monkeypatch):
+    from codesync import wip_store
+
+    bare, office, _, cfg, _ = _setup_two_machines(tmp_path)
+    (office / "edited.py").write_text("draft\n")
+    route = wip_store.Route(str(bare), source_id=22)
+    monkeypatch.setattr(wip_store.Inventory, "resolve", lambda self, url: route)
+
+    def unavailable(*args):
+        raise wip_store.Unavailable("offline")
+
+    monkeypatch.setattr(wip_store.Route, "fetch", unavailable)
+    with _as_machine(monkeypatch, cfg, "machine"):
+        for pull in (True, False):
+            out = shadow_wip.sync_repo_shadow(office, do_pull=pull)
+            assert not out.ok and not out.published_wip
+            assert (office / "edited.py").read_text() == "draft\n"
+    assert not _git(bare, "for-each-ref", "refs/codesync/")
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("remote.origin.mirror", "true"),
+    ("remote.origin.push", "refs/codesync/*:refs/codesync/*"),
+])
+def test_formal_push_cannot_mirror_private_refs(tmp_path, monkeypatch, key, value):
+    bare, office, _, cfg, _ = _setup_two_machines(tmp_path)
+    _git(office, "config", key, value)
+    _git(office, "update-ref", "refs/codesync/local-backup/test", "HEAD")
+    _git(office, "commit", "-m", "formal", "--allow-empty")
+    with _as_machine(monkeypatch, cfg, "machine"):
+        assert not shadow_wip.sync_repo_shadow(office).ok
+    assert not _git(bare, "for-each-ref", "refs/codesync/")

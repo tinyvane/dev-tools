@@ -562,6 +562,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="只执行一轮全量静默同步并更新守护状态后退出",
     )
     daemon_sub.add_parser(
+        "request-flush",
+        help="请求本机守护进程快推受管仓库的草稿，按本次回执返回 JSON",
+        description=(
+            "通过正在运行的本机守护进程快推受管仓库中的私有草稿和待推送的提交。\n"
+            "返回本次请求的 JSON 回执。未确认完成时退出码非零。"
+        ),
+    )
+    daemon_sub.add_parser(
         "flush",
         help="立即静默上传本机未提交草稿、新建目录与根目录单文件",
         description=(
@@ -625,6 +633,12 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if (args.command == "daemon" and args.daemon_command == "request-flush"
+            and not args.version and not args.update):
+        # No network, configuration bootstrap or update banners in the relay.
+        from codesync.flush_request import run
+        return run()
 
     # Report the outcome of a prior background --update (v2.12.0), so the user
     # learns whether it finished without having to guess. Best-effort, no network.

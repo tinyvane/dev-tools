@@ -4,6 +4,13 @@ Notes for future Claude sessions working on this repo.
 
 ## 项目本质
 
+### Manual flush requests (2.43.1)
+
+- The relay only creates an exclusive, empty, local marker. The live daemon issues a fresh ticket per attempt.
+  Never deserialize executable actions, paths or credentials. Treat missing, expired or unmatched receipts as failures.
+- Keep the local direct flush path available. Requests to the daemon use shadow mode, preserve the existing version
+  and private destination checks, and never publish orphan directories or synchronize loose files.
+
 单一 `dev-tools` 仓库中的两个独立工具：跨平台 Git repo 同步工具 `codesync`，以及 Windows Codex
 状态/移动工作区工具 `tools/portablecodex`。**V1 已 frozen，V2 在 main 分支开发中。**
 

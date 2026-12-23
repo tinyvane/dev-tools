@@ -36,6 +36,7 @@ from xml.sax.saxutils import escape as xml_escape
 from codesync import (
     auth,
     config as cfg_mod,
+    flush_request,
     followups,
     git_ops,
     git_transport,
@@ -996,6 +997,7 @@ class DaemonEngine:
         self.last_result: str = "idle"
         self.last_detail: str = "等待变更"
         self.notified_at: dict[tuple[str, str], float] = {}
+        self.manual_flush: flush_request.Inbox | None = None
 
     def _discover_repos(self, cfg: cfg_mod.Config) -> tuple[list[Path], dict[Path, set[str]]]:
         roots = cfg.code_roots_expanded
@@ -1060,6 +1062,7 @@ class DaemonEngine:
             "active_since": self.active_since,
             "synced_count": self.synced_count,
             "pending_repos": pending,
+            "manual_flush": self.manual_flush.snapshot() if self.manual_flush else None,
         })
 
     def _run_full_cycle(
@@ -1582,6 +1585,7 @@ def run_daemon(*, once: bool = False) -> int:
     clear_daemon_yield()
 
     engine = DaemonEngine()
+    engine.manual_flush = flush_request.Inbox()
     engine.last_result = "starting"
     engine.last_detail = "守护进程已启动，正在初始化"
     engine._persist_state()
@@ -1616,6 +1620,11 @@ def run_daemon(*, once: bool = False) -> int:
                 service.configure(current_cfg)
             except Exception as exc:
                 log_daemon(f"连续草稿配置暂不可用 ({type(exc).__name__})")
+            if engine.manual_flush.pending():
+                engine.manual_flush.serve(
+                    engine._persist_state, lambda: flush_daemon(quiet=True, managed_only=True),
+                    busy=locked_now or stop_requested or stop_file.exists() or _has_fresh_yield_request(),
+                )
             engine.step(session_locked=locked_now, session_unlocked=unlocked_now or service.take_rescan())
             try:
                 cfg = cfg_mod.load()
@@ -1631,7 +1640,7 @@ def run_daemon(*, once: bool = False) -> int:
                         pass
                     stop_requested = True
                     break
-                if session_watcher.wakeup_event.wait(
+                if engine.manual_flush.pending() or session_watcher.wakeup_event.wait(
                     timeout=min(0.5, max(0.05, end_mono - time.monotonic())),
                 ):
                     break
@@ -1643,22 +1652,24 @@ def run_daemon(*, once: bool = False) -> int:
     return 0
 
 
-def flush_daemon(*, quiet: bool = False) -> int:
+def flush_daemon(*, quiet: bool = False, managed_only: bool = False) -> int:
     """Immediately upload local uncommitted drafts, new folders, and root files."""
     git_transport.configure_github_ssh_over_443()
     git_transport.configure_http_stall_detection()
 
-    with daemon_sync_mutex(timeout_sec=60.0) as locked:
+    with daemon_sync_mutex(timeout_sec=1.0 if managed_only else 60.0) as locked:
         if not locked:
             if not quiet:
                 output.warn("后台正在执行另一轮同步，本次 flush 已跳过。")
             return 1
 
         cfg = cfg_mod.load()
+        if managed_only and (not cfg.commit or not cfg.commit.enabled or cfg.commit.mode != "shadow"):
+            return 1
         if cfg_mod.code_root_problems(cfg):
             if not quiet:
                 output.detail("代码目录暂未挂载，跳过本次 flush。")
-            return 0
+            return 1 if managed_only else 0
         from codesync.updater import enforce_up_to_date
         if not enforce_up_to_date(cfg.update):
             return 1
@@ -1683,15 +1694,17 @@ def flush_daemon(*, quiet: bool = False) -> int:
 
         try:
             output.section("即时推送本地工作区 (daemon flush)")
-            if cfg.publish is not None:
+            if not managed_only and cfg.publish is not None:
                 publish.publish_orphans(cfg, quiet_confirm=True)
 
-            if cfg.auto_clone and cfg.auto_clone.owner:
+            if not managed_only and cfg.auto_clone and cfg.auto_clone.owner:
                 root_files.sync_root_loose_files(
                     cfg, do_pull=True, do_push=True,
                 )
 
             top_repos = git_ops.find_repos(roots)
+            if managed_only and not top_repos:
+                return 1
             recurse = (cfg.submodules is None) or cfg.submodules.recurse
             sub_skip = tuple(cfg.submodules.skip) if cfg.submodules else ()
             exclude_map: dict[Path, set[str]] = {}
@@ -1707,17 +1720,29 @@ def flush_daemon(*, quiet: bool = False) -> int:
             commit_cfg = cfg.commit or cfg_mod.CommitConfig()
             skip_commit = set(commit_cfg.skip)
             if commit_cfg.enabled and writable_repos and commit_cfg.mode == "shadow":
+                if managed_only:
+                    excluded = git_ops.excluded_checkouts(writable_repos, commit_cfg.shadow_skip)
+                    writable_repos = [r for r in writable_repos if r.name not in excluded]
+                    if not writable_repos:
+                        return 1
                 wip_state = shadow_wip.load_wip_state()
                 entries = wip_state.get("Entries", {})
                 tracked_repo_keys = {k.split("::", 1)[0] for k in entries}
-                dirty_or_tracked = [
-                    r for r in writable_repos
-                    if (
-                        shadow_wip.normalize_repo_key(r) in tracked_repo_keys
-                        or git_ops._is_dirty(r)
-                        or git_ops._needs_push(r)
-                    )
-                ]
+                dirty_or_tracked = []
+                for repo in writable_repos:
+                    tracked = shadow_wip.normalize_repo_key(repo) in tracked_repo_keys
+                    if managed_only:
+                        status = proc.run(["git", "-C", str(repo), "status", "--porcelain"],
+                                          timeout=proc.T_QUICK)
+                        if status.returncode != 0:
+                            return 1
+                        dirty = bool(status.stdout.strip())
+                    else:
+                        dirty = not tracked and git_ops._is_dirty(repo)
+                    if tracked or dirty or git_ops._needs_push(repo):
+                        if managed_only and not git_ops.origin_url(repo):
+                            return 1
+                        dirty_or_tracked.append(repo)
                 if dirty_or_tracked:
                     outcomes = shadow_wip.parallel_shadow_sync(
                         dirty_or_tracked,
@@ -1728,7 +1753,12 @@ def flush_daemon(*, quiet: bool = False) -> int:
                         do_push=True,
                         exclude_map=exclude_map,
                     )
-                    if any(not o.ok for o in outcomes):
+                    incomplete = managed_only and (
+                        len(outcomes) != len(dirty_or_tracked)
+                        or {o.repo for o in outcomes} != set(dirty_or_tracked)
+                        or any(o.conflict or o.yielded or o.oversized_count for o in outcomes)
+                    )
+                    if incomplete or any(not o.ok for o in outcomes):
                         log_daemon("daemon flush 未完成，草稿仍在本机")
                         return 1
             else:

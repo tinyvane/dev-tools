@@ -471,7 +471,11 @@ def _run_sync(status_only: bool = False, net_workers: int | None = None,
         return _YIELD_RC
 
     if use_shadow_wip:
-        from codesync import shadow_wip
+        from codesync import continuity, shadow_wip, workarea
+        for link in workarea.discover(cfg):
+            pull_repos.append(link)
+            push_repos.append(link)
+            exclude_map[link] = continuity.exclusions(link, cfg)
         output.section(f"并发影子同步与分支对齐 (workers={resolved_net_workers})")
         outcomes = shadow_wip.parallel_shadow_sync(
             pull_repos,

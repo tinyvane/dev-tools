@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from codesync import followups, output, proc, reserved_names
+from codesync import followups, output, proc, reserved_names, wip_store, workarea
 from codesync.remote_url import normalize, parse_github_remote
 
 
@@ -893,12 +893,17 @@ def _push_command(repo: Path) -> list[str]:
     """Build a first-push command without overriding any existing branch intent."""
     ordinary = ["git", "-C", str(repo), "push", "--quiet"]
     head = proc.run(
-        ["git", "-C", str(repo), "symbolic-ref", "--quiet", "--short", "HEAD"],
+        ["git", "-C", str(repo), "symbolic-ref", "--quiet", "HEAD"],
         timeout=proc.T_QUICK,
     )
-    branch = head.stdout.strip()
-    if head.returncode != 0 or not branch:
-        return ordinary
+    ref = head.stdout.strip()
+    branch = ref.removeprefix("refs/heads/")
+    if head.returncode or not ref.startswith("refs/heads/") or not branch:
+        raise wip_store.Unavailable("当前分支无法核实，已暂停推送")
+    if workarea.is_inside(repo) or workarea.private_branch(branch):
+        raise wip_store.Unavailable("后台开发分支仅允许私库同步")
+    # Also guard ordinary pushes made outside the shadow sync pipeline.
+    wip_store.guard_formal_push(repo)
 
     for key in (f"branch.{branch}.remote", f"branch.{branch}.merge"):
         configured = proc.run(
@@ -939,7 +944,10 @@ def _run_one(repo: Path, op: str, *, rebase: bool = True) -> OpResult:
     if op == "push" and not _needs_push(repo):
         return OpResult(repo=repo, ok=True, code=0, detail="无待推送提交", skipped=True)
 
-    args = _push_command(repo) if op == "push" else ["git", "-C", str(repo), op]
+    try:
+        args = _push_command(repo) if op == "push" else ["git", "-C", str(repo), op]
+    except wip_store.Unavailable as exc:
+        return OpResult(repo=repo, ok=False, code=1, detail=str(exc), retryable=False)
     # Quieter output, but keep errors.
     if op == "pull":
         if rebase:

@@ -14,6 +14,8 @@ import struct
 import sys
 from threading import Event
 
+from codesync import workarea
+
 Notify = Callable[[Path | None], None]
 _SKIP_DIRS = frozenset({
     "node_modules", ".venv", "venv", "__pycache__", ".next", ".tox", ".gradle",
@@ -22,6 +24,10 @@ _SKIP_DIRS = frozenset({
 
 
 def useful(parts: tuple[str, ...]) -> bool:
+    if parts and parts[0] == workarea.AREA:
+        if len(parts) < 2 or not workarea.branch(parts[1]):
+            return False
+        parts = parts[1:]
     if not parts or parts[0].startswith("."):
         return False
     if ".git" in parts:
@@ -55,7 +61,12 @@ def _linux(root: Path, notify: Notify, stop: Event, ready: Event) -> None:
         while pending and not stop.is_set():
             base = pending.pop()
             rel = base.relative_to(root).parts
-            if rel and (rel[0].startswith(".") or base.name in _SKIP_DIRS):
+            if rel and rel[0] == workarea.AREA:
+                if len(rel) >= 2 and not workarea.branch(rel[1]):
+                    continue
+            elif rel and rel[0].startswith("."):
+                continue
+            if rel and base.name in _SKIP_DIRS:
                 continue
             if ".git" in rel:
                 tail = rel[rel.index(".git") + 1:]

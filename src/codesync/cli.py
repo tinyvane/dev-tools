@@ -28,11 +28,11 @@ def _positive_worker_count(value: str) -> int:
 # config-path, migrate-config, plain --help, `trash list` — is local-only and
 # must not pay for SSH setup, which can block on an HTTPS host-key probe.
 _SSH_COMMANDS = frozenset({
-    "sync", "resume", "pull", "push", "init", "fork-setup", "rename", "delete",
+    "sync", "resume", "workspace", "pull", "push", "init", "fork-setup", "rename", "delete",
 })
 
 _CODE_ROOT_COMMANDS = frozenset({
-    "sync", "resume", "pull", "push", "fork-setup", "rename", "delete", "trash",
+    "sync", "resume", "workspace", "pull", "push", "fork-setup", "rename", "delete", "trash",
 })
 
 
@@ -365,6 +365,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_resume.add_argument("--json", action="store_true", help="输出本次接续状态，便于开发工具读取")
 
+    p_workspace = sub.add_parser(
+        "workspace",
+        help="从主目录核对或创建受管开发工作树",
+        description="create 创建并登记后台工作树。refresh 核对私库，仅补齐新工作树。",
+    )
+    p_workspace.add_argument("action", choices=["create", "refresh"], help="创建独立工作树或接收新登记")
+    p_workspace.add_argument("--json", action="store_true", help="仅输出本机接续信息")
+
     p_sync = sub.add_parser(
         "sync",
         help="一键同步：克隆、发布、自动提交、拉取（rebase）、推送",
@@ -676,6 +684,10 @@ def main(argv: list[str] | None = None) -> int:
     # SSH setup can reach the network; pay that cost only after the local
     # configuration has passed preflight.
     _configure_ssh_if_needed(args)
+
+    if args.command == "workspace":
+        from codesync.workspace import run
+        return run(machine=args.json, refresh=args.action == "refresh")
 
     if args.command == "resume":
         from codesync.resume import run

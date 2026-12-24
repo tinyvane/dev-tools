@@ -1001,11 +1001,12 @@ class DaemonEngine:
 
     def _discover_repos(self, cfg: cfg_mod.Config) -> tuple[list[Path], dict[Path, set[str]]]:
         roots = cfg.code_roots_expanded
+        from codesync import workarea
         top_repos = git_ops.find_repos(roots)
         recurse = (cfg.submodules is None) or cfg.submodules.recurse
         sub_skip = tuple(cfg.submodules.skip) if cfg.submodules else ()
         exclude_map: dict[Path, set[str]] = {}
-        all_repos = list(top_repos)
+        all_repos = list(top_repos) + workarea.discover(cfg)
         if recurse and top_repos:
             owners = git_ops.my_owners(cfg, top_repos)
             nested = git_ops.find_nested_repos(top_repos, owners, skip=sub_skip)
@@ -1401,6 +1402,8 @@ class DaemonEngine:
             self._persist_state()
             return 0
 
+        from codesync import continuity
+        service = continuity.current(cfg)
         fg_wall = _read_foreground_sync_wall()
         if not force_full and fg_wall > self.seen_fg_wall:
             self.seen_fg_wall = fg_wall
@@ -1410,9 +1413,12 @@ class DaemonEngine:
             self.repo_last_change.clear()
             self.root_last_change = None
             self._refresh_baselines(cfg)
-            self.last_full_sync_mono = mono
-            self.last_remote_check_mono = mono
-            self.last_full_sync_at = _utc_now_iso()
+            # A separate foreground process cannot refresh the daemon's
+            # per-project receipts. Preserve its regular verification cadence.
+            if not service:
+                self.last_full_sync_mono = mono
+                self.last_remote_check_mono = mono
+                self.last_full_sync_at = _utc_now_iso()
             self.last_result = "ok"
             self.last_detail = "前台同步已完成，已对齐本地基线"
             log_daemon(self.last_detail)
@@ -1438,8 +1444,6 @@ class DaemonEngine:
             return 0 if rc == DAEMON_YIELDED_RC else rc
 
         # 1. Local signature scan
-        from codesync import continuity
-        service = continuity.current(cfg)
         all_repos, exclude_map = self._discover_repos(cfg)
         pub_skip = set(cfg.publish.skip) if cfg.publish else set()
         current_keys: set[str] = set()
@@ -1720,6 +1724,11 @@ def flush_daemon(*, quiet: bool = False, managed_only: bool = False) -> int:
             commit_cfg = cfg.commit or cfg_mod.CommitConfig()
             skip_commit = set(commit_cfg.skip)
             if commit_cfg.enabled and writable_repos and commit_cfg.mode == "shadow":
+                from codesync import workarea
+                from codesync import continuity
+                for link in workarea.discover(cfg):
+                    writable_repos.append(link)
+                    exclude_map[link] = continuity.exclusions(link, cfg)
                 if managed_only:
                     excluded = git_ops.excluded_checkouts(writable_repos, commit_cfg.shadow_skip)
                     writable_repos = [r for r in writable_repos if r.name not in excluded]

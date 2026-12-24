@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from codesync import (
-    checkpoint, config, continuity, daemon, output, shadow_wip as w, updater, wip_store,
+    checkpoint, config, continuity, daemon, output, shadow_wip as w, updater, wip_store, workarea,
 )
 
 
@@ -17,7 +17,9 @@ def locate(cfg: config.Config, cwd: Path) -> Path | None:
     actual = cwd.resolve(strict=True)
     found = []
     for root in cfg.code_roots_expanded:
-        if actual.parent == root.resolve(strict=True):
+        if workarea.is_inside(actual):
+            root = root / workarea.AREA
+        if actual.parent == root.resolve():
             candidate = root / actual.name
             if candidate.samefile(actual) and checkpoint.managed(cfg, candidate):
                 found.append(candidate)

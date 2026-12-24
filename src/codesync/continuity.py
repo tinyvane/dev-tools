@@ -13,7 +13,7 @@ import uuid
 
 from codesync import (
     checkpoint, config, file_events, git_ops, paths, power_events, proc,
-    shadow_wip as w, updater, wip_store,
+    shadow_wip as w, updater, wip_store, workarea,
 )
 
 
@@ -175,6 +175,7 @@ class Service:
         self.wake = threading.Event()
         self.hints: dict[Path, set[str]] = {}
         self.records: dict[Path, dict] = {}
+        self.parents: dict[Path, str] = {}
         self.sources: dict[Path, tuple[str, ...]] = {}
         self.watchers: dict[Path, threading.Event] = {}
         self.power_ready = threading.Event()
@@ -288,6 +289,7 @@ class Service:
     def hint(self, root: Path, parts: tuple[str, ...]):
         if not parts or not file_events.useful(parts):
             return
+        root, parts = workarea.split(root, parts)
         repo = root / parts[0]
         with self.lock:
             if len(self.hints) > 2048:
@@ -313,10 +315,11 @@ class Service:
                 if rel.startswith(".git/worktrees/"):
                     try:
                         linked = Path((repo / rel / "gitdir").read_text(encoding="utf-8").strip()).parent
-                        if (linked.parent.resolve(strict=True) == repo.parent.resolve(strict=True)
+                        base = repo.parent / workarea.AREA if workarea.is_inside(linked) else repo.parent
+                        if (linked.parent.resolve(strict=True) == base.resolve(strict=True)
                                 and checkpoint.managed(self.cfg, linked)
                                 and w.common_dir(linked) == w.common_dir(repo)):
-                            self.mark(repo.parent / linked.name)
+                            self.mark(base / linked.name)
                     except (OSError, ValueError):
                         pass
                     filenames.discard(rel)
@@ -326,7 +329,7 @@ class Service:
 
     def poll_change(self, repo: Path):
         """When native events are down, queue the signature delta promptly."""
-        watcher = self.watchers.get(repo.parent)
+        watcher = self.watchers.get(repo.parent.parent if workarea.is_inside(repo) else repo.parent)
         if watcher is not None and not watcher.is_set() and checkpoint.managed(self.cfg, repo):
             self.mark(repo)
 
@@ -336,9 +339,24 @@ class Service:
             self.queue.mark(repo, stamp, stamp < self.urgent_until)
             self.changed = True
 
+    def _remember_parent(self, repo: Path):
+        # Display hint only. A handoff verifies the live Git link and the
+        # private registration independently, including after a rename.
+        try:
+            if (repo / ".git").is_file() and checkpoint.managed(self.cfg, repo):
+                name = w.common_dir(repo).parent.name
+                with self.lock:
+                    self.parents[repo] = name
+                return
+        except (OSError, RuntimeError, ValueError):
+            pass
+        with self.lock:
+            self.parents.pop(repo, None)
+
     def observed(self, result: w.ShadowRepoOutcome):
         if not checkpoint.managed(self.cfg, result.repo):
             return
+        self._remember_parent(result.repo)
         scan = result.inspection
         if result.conflict:
             state = "conflict"
@@ -391,7 +409,7 @@ class Service:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return
         # A saved queue cannot select arbitrary paths on startup.
-        for repo in git_ops.find_repos(self.cfg.code_roots_expanded):
+        for repo in git_ops.find_repos(self.cfg.code_roots_expanded) + workarea.discover(self.cfg):
             if repo.name in pending and checkpoint.managed(self.cfg, repo):
                 self.mark(repo)
 
@@ -408,7 +426,8 @@ class Service:
                 if path.name in projects:
                     projects[path.name] = observation("ambiguous")
                 else:
-                    projects[path.name] = record
+                    home = self.parents.get(path)
+                    projects[path.name] = dict(record, primary=home) if home else record
             data = dict(schema=1, pid=os.getpid(), heartbeat=now(), running=self.running,
                         events=bool(self.watchers) and all(r.is_set() for r in self.watchers.values()),
                         power=self.power_ready.is_set() or self.session.power_active,
@@ -441,13 +460,15 @@ class Service:
             self.wake.clear()
             self.stop_event.wait(0.1)
 
-    def _save(self, repo: Path) -> dict:
+    def _save(self, repo: Path) -> dict | None:
         from codesync import daemon
         if not checkpoint.managed(self.cfg, repo):
             return observation("excluded")
         with daemon._background.enter(0.2) as owned:
             if not owned or daemon._has_fresh_yield_request():
-                raise checkpoint.Deferred("等待前台操作")
+                # No inspection has started. The queue masks the last proof
+                # with retry until we can compare a new capture against it.
+                return None
             if config.load() != self.cfg or config.code_root_problems(self.cfg):
                 raise checkpoint.Deferred("配置或根目录变化")
             item = checkpoint.capture(repo, exclusions(repo, self.cfg))
@@ -492,14 +513,19 @@ class Service:
             retry = False
             try:
                 row = self._save(repo)
-                if row["state"] in ("saved", "conflict", "incoming"):
-                    daemon.log_daemon(f"连续草稿 {repo.name} {row['state']}")
+                if row is None:
+                    retry = True
+                else:
+                    self._remember_parent(repo)
+                    if row["state"] in ("saved", "conflict", "incoming"):
+                        daemon.log_daemon(f"连续草稿 {repo.name} {row['state']}")
             except Exception as exc:
                 retry = True
                 row = observation("retry")
                 if change.attempts in (0, 4):
                     daemon.log_daemon(f"连续草稿保留在本机并重试 {repo.name} ({type(exc).__name__})")
             with self.lock:
-                self.records[repo] = row
+                if row is not None:
+                    self.records[repo] = row
                 self.queue.finish(repo, change, time.monotonic(), retry=retry)
                 self.changed = True

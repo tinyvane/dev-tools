@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-from codesync import checkpoint, config, git_ops, proc, reserved_names, shadow_wip as w, wip_store
+from codesync import checkpoint, config, git_ops, proc, reserved_names, shadow_wip as w, wip_store, workarea
 
 PREFIX = "refs/codesync/linked-v1/"
 CACHE = "refs/codesync/linked-cache/"
@@ -57,6 +57,10 @@ class Entry:
     folder: str
     branch: str
     anchor: str
+    area: str = ""
+
+    def location(self, repo: Path) -> Path:
+        return (repo.parent / workarea.AREA if self.area else repo.parent) / self.folder
 
     def key(self) -> str:
         raw = "\0".join((self.project, self.primary.casefold(), self.folder.casefold()))
@@ -74,13 +78,21 @@ class Entry:
                 or len(self.branch.encode()) > 220
                 or any(ord(ch) < 32 for ch in self.branch)):
             raise Blocked("工作树登记与本项目不匹配或被排除")
+        if ((self.area and (self.area != "managed-v1" or workarea.branch(self.folder) != self.branch))
+                or (not self.area and (workarea.private_branch(self.branch) or workarea.branch(self.folder)))):
+            raise Blocked("后台工作树与登记分支不符")
         _git(repo, "check-ref-format", "refs/heads/" + self.branch)
 
     def store(self, repo: Path) -> str:
         # A parentless metadata-only object. Never publish local file contents
         # or unpublished history as a side effect of registering a directory.
         tree = _git(repo, "hash-object", "-w", "-t", "tree", "--stdin")
-        message = MARKER + "\n\n" + json.dumps(asdict(self), ensure_ascii=True, sort_keys=True)
+        # Keep the existing sibling format readable by older clients. An old
+        # client must reject the new area field rather than use a visible path.
+        data = asdict(self)
+        if not self.area:
+            del data["area"]
+        message = MARKER + "\n\n" + json.dumps(data, ensure_ascii=True, sort_keys=True)
         return _git(repo, "-c", "user.name=codesync", "-c", "user.email=codesync@noreply.local",
                     "commit-tree", tree, "-m", message)
 
@@ -114,6 +126,8 @@ def _known(repo: Path, oid: str) -> bool:
 def _matches(repo: Path, folder: Path, entry: Entry) -> bool:
     # Check both directions of Git's link, including the resolved volume path.
     try:
+        if (entry.area and not workarea.valid(folder.parent)):
+            return False
         if (reserved_names._is_link_or_reparse(folder.lstat()) or not folder.is_dir()
                 or not (folder / ".git").is_file() or (folder / ".git").is_symlink()):
             return False
@@ -129,12 +143,18 @@ def _matches(repo: Path, folder: Path, entry: Entry) -> bool:
 
 
 def _install(repo: Path, entry: Entry, cfg: config.Config) -> Path:
-    destination = repo.parent / entry.folder
+    destination = entry.location(repo)
     for root in cfg.code_roots_expanded:
-        if any(unicodedata.normalize("NFC", p.name).casefold() == entry.folder.casefold() for p in root.iterdir()):
-            raise Blocked("目标名称被占用")
+        for base in (root, root / workarea.AREA):
+            if base != root and not workarea.valid(base):
+                continue
+            if any(unicodedata.normalize("NFC", p.name).casefold() == entry.folder.casefold()
+                   for p in base.iterdir()):
+                raise Blocked("目标名称被占用")
     origin_ref = "refs/remotes/origin/" + entry.branch
     remote = w._rev_parse(repo, origin_ref)
+    if entry.area and remote:
+        raise Blocked("后台工作树不能与正式远端分支重名")
     tip = remote or entry.anchor
     if not _known(repo, tip):
         raise Blocked("等待正式仓库可验证的分支基线")
@@ -145,6 +165,8 @@ def _install(repo: Path, entry: Entry, cfg: config.Config) -> Path:
         raise Blocked("已有本地分支，未自动签出或移动")
     # Exclusive mkdir prevents reuse of a pre-existing empty folder. Git will
     # reject checked-out branches. Never use -B, --force, prune or reset.
+    if entry.area:
+        workarea.ensure(repo.parent)
     destination.mkdir(mode=0o700)
     try:
         _git(repo, "-c", "core.hooksPath=" + os.devnull, "-c", "submodule.recurse=false",
@@ -179,18 +201,30 @@ def reconcile(repo: Path, cfg: config.Config, route: wip_store.Route,
             if key != item.key() or (key in seen and seen[key] != oid):
                 raise Blocked("同名工作树登记发生变化，保留现场")
             entries[key] = item
+        # Verify all new private branch tips before creating any directory.
+        # Existing links have a separate exact check in workarea.read_tip.
+        needed = [(key, e) for key, e in entries.items()
+                  if receive and e.area and key not in seen]
+        if needed:
+            route.fetch(repo, *(workarea.refspec(route, key) for key, _ in needed))
+            for key, entry in needed:
+                tip = w._rev_parse(repo, workarea.TIP_CACHE + key)
+                if (not tip or w._rev_parse(repo, tip + "^{commit}") != tip
+                        or not w._is_ancestor(repo, entry.anchor, tip)):
+                    raise Blocked("新工作树的私有基线无法核实")
         additions = {}
         for folder in siblings:
             if not checkpoint.managed(cfg, folder):
                 continue
             entry = Entry(_scope(route), repo.name, folder.name, w._current_branch(folder) or "",
-                          w._rev_parse(folder, "HEAD") or "")
+                          w._rev_parse(folder, "HEAD") or "",
+                          "managed-v1" if workarea.is_inside(folder) else "")
             entry.validate(repo, route, cfg)
-            if not _matches(repo, folder, entry):
+            if (not entry.location(repo).samefile(folder) or not _matches(repo, folder, entry)):
                 raise Blocked("工作树反向链接不匹配")
             key = entry.key()
             if key in entries:
-                if (entries[key].branch, entries[key].folder) != (entry.branch, entry.folder):
+                if (entries[key].branch, entries[key].folder, entries[key].area) != (entry.branch, entry.folder, entry.area):
                     raise Blocked("目录对应不同分支，未切换")
                 continue
             if key in seen:
@@ -203,7 +237,10 @@ def reconcile(repo: Path, cfg: config.Config, route: wip_store.Route,
             if len(entries) > _MAX:
                 raise Blocked("工作树登记数量超限")
             try:
-                route.create_refs(repo, {PREFIX + key: oid for key, oid in additions.items()})
+                publication = {PREFIX + key: oid for key, oid in additions.items()}
+                publication.update({workarea.TIPS + key: entries[key].anchor
+                                    for key in additions if entries[key].area})
+                route.create_refs(repo, publication)
             except wip_store.RegistrationUnconfirmed:
                 # Concurrent initial scans can publish the same manifest with
                 # different commit dates. Also handle an interrupted reply.
@@ -220,7 +257,11 @@ def reconcile(repo: Path, cfg: config.Config, route: wip_store.Route,
                         raise
                     remote = Entry.load(repo, oid)
                     remote.validate(repo, route, cfg)
-                    if remote != entries[key] or not _matches(repo, repo.parent / remote.folder, remote):
+                    if remote.area:
+                        route.fetch(repo, workarea.refspec(route, key))
+                        if w._rev_parse(repo, workarea.TIP_CACHE + key) != remote.anchor:
+                            raise Blocked("后台工作树已变化，保留本机内容") from None
+                    if remote != entries[key] or not _matches(repo, remote.location(repo), remote):
                         raise Blocked("并发登记的工作树与本地不符，保留现场") from None
                 cache = fresh
             else:
@@ -229,7 +270,7 @@ def reconcile(repo: Path, cfg: config.Config, route: wip_store.Route,
                 cache.update(additions)
         created = []
         for key, entry in entries.items():
-            folder = repo.parent / entry.folder
+            folder = entry.location(repo)
             if key in seen:
                 # Disappearance is not permission to recreate a removed folder.
                 continue
@@ -258,7 +299,8 @@ def reconcile(repo: Path, cfg: config.Config, route: wip_store.Route,
 def advertise(folder: Path, cfg: config.Config, inventory: wip_store.Inventory) -> None:
     """Register at the first change, including the .git marker of a new link."""
     primary = w.common_dir(folder).parent
-    if primary.parent != folder.parent.resolve(strict=True):
+    base = folder.parent.parent if workarea.is_inside(folder) else folder.parent
+    if primary.parent != base.resolve(strict=True):
         raise Blocked("附加目录必须与主目录同级")
     origin = _git(primary, "remote", "get-url", "origin")
     route = inventory.resolve(origin)
@@ -269,7 +311,8 @@ def advertise(folder: Path, cfg: config.Config, inventory: wip_store.Inventory) 
     if seen and seen == w._rev_parse(primary, CACHE + key):
         entry = Entry.load(primary, seen)
         entry.validate(primary, route, cfg)
-        if entry.key() != key or entry.folder != folder.name or not _matches(primary, folder, entry):
+        if (entry.key() != key or entry.folder != folder.name or not entry.location(primary).samefile(folder)
+                or not _matches(primary, folder, entry)):
             raise Blocked("已有的工作树登记与本机不符")
         return
     reconcile(primary, cfg, route, [folder], receive=False)

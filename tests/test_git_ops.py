@@ -592,6 +592,7 @@ def test_push_non_fast_forward_gets_actionable_divergence_detail(
     repo = tmp_path / "repo"
     followups.clear()
     monkeypatch.setattr(git_ops, "_needs_push", lambda path: True)
+    monkeypatch.setattr(git_ops, "_push_command", lambda path: ["git", "-C", str(path), "push", "--quiet"])
     monkeypatch.setattr(
         git_ops.proc,
         "run",
@@ -612,6 +613,7 @@ def test_push_non_fast_forward_gets_actionable_divergence_detail(
 def test_push_other_failure_keeps_short_error_detail(monkeypatch, tmp_path: Path):
     repo = tmp_path / "repo"
     monkeypatch.setattr(git_ops, "_needs_push", lambda path: True)
+    monkeypatch.setattr(git_ops, "_push_command", lambda path: ["git", "-C", str(path), "push", "--quiet"])
     monkeypatch.setattr(
         git_ops.proc,
         "run",
@@ -1781,3 +1783,18 @@ def test_submodule_update_timeout_is_pinned_not_derived(monkeypatch, tmp_path):
     git_ops.update_submodules([tmp_path], max_workers=1)
 
     assert seen == [proc.T_NET_LONG]
+
+
+def test_uncertain_branch_cannot_fall_back_to_ordinary_push(monkeypatch, tmp_path: Path):
+    calls = []
+
+    def fail(cmd, **kwargs):
+        calls.append(cmd)
+        return _fake_git_result(cmd, 128, stderr="unreadable HEAD")
+
+    monkeypatch.setattr(git_ops, "_needs_push", lambda path: True)
+    monkeypatch.setattr(git_ops.proc, "run", fail)
+    result = git_ops._run_one(tmp_path, "push")
+    assert not result.ok and not result.retryable
+    assert "分支无法核实" in result.detail
+    assert all("push" not in args for args in calls)

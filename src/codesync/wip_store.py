@@ -12,7 +12,7 @@ import time
 from urllib.parse import unquote, urlsplit
 import uuid
 
-from codesync import proc
+from codesync import proc, workarea
 
 VAULT = "codesync-private-wip"
 _GH = re.compile(
@@ -106,7 +106,7 @@ def _local(url: str) -> bool:
 def guard_formal_push(repo: Path) -> None:
     """Ordinary git push must not mirror local draft/backup refs to origin."""
     res = proc.run(
-        ["git", "-C", str(repo), "config", "--get-regexp", r"^remote\..*\.(mirror|push)$"],
+        ["git", "-C", str(repo), "config", "--get-regexp", r"^(remote\..*\.(mirror|push)|push\.default)$"],
         timeout=proc.T_QUICK,
     )
     if res.returncode == 1 and not res.stdout and not res.stderr:
@@ -115,10 +115,24 @@ def guard_formal_push(repo: Path) -> None:
         raise Unavailable("无法核实正式推送范围")
     for line in res.stdout.splitlines():
         key, _, value = line.partition(" ")
+        if key == "push.default":
+            if value.casefold() == "matching":
+                # A name collision may have appeared on origin since the
+                # workspace was created. Matching pushes other checked-out
+                # branches as well as the current one.
+                refs = proc.run(["git", "-C", str(repo), "for-each-ref", "--count=1",
+                                 "--format=%(refname)", "refs/heads/codesync/work-*"],
+                                timeout=proc.T_QUICK)
+                if refs.returncode or refs.stdout.strip() or refs.stderr.strip():
+                    raise Unavailable("同名分支批量推送可能包含后台工作树，已暂停推送")
+            continue
         if key.endswith(".mirror") and value.casefold() in {"no", "false", "off", "0"}:
             continue
         source = value.removeprefix("+").split(":", 1)[0]
-        if key.endswith(".push") and (source == "HEAD" or source.startswith("refs/heads/")):
+        if key.endswith(".push") and (source == "HEAD" or (
+            source.startswith("refs/heads/") and not any(s in source for s in ("*", "^", "~", "@{", ".."))
+            and not workarea.private_branch(source.removeprefix("refs/heads/"))
+        )):
             continue
         raise Unavailable("镜像或自定义推送范围可能包含本地草稿，已暂停推送")
 
@@ -171,8 +185,10 @@ class Route:
     def create_refs(self, repo: Path, entries: dict[str, str]) -> None:
         """Atomic, create-only private layout publication with empty leases."""
         git, name = self._remote(repo, write=True)
-        if not entries or any(not re.fullmatch(r"refs/codesync/linked-v1/[a-f0-9]{64}", ref)
-                              or not re.fullmatch("[a-f0-9]{40}", oid) for ref, oid in entries.items()):
+        if not entries or any(not re.fullmatch(r"refs/codesync/(?:linked|work)-v1/[a-f0-9]{64}", ref)
+                              or not re.fullmatch("[a-f0-9]{40}", oid)
+                              or ref.replace("/work-v1/", "/linked-v1/") not in entries
+                              for ref, oid in entries.items()):
             raise Unavailable("工作树登记范围无效")
         res = proc.run(
             [*git, "push", "--atomic", "--quiet", "--no-follow-tags", "--recurse-submodules=no",
@@ -255,17 +271,30 @@ class Route:
             raise Unavailable("无法核实旧草稿的私有归档，保留本机内容")
         return result.stdout.strip() == oid + "\t" + marker
 
-    def push(self, repo: Path, ref: str, oid: str, *, expected: str) -> None:
+    def push(self, repo: Path, ref: str, oid: str, *, expected: str,
+             advance: tuple[str, str, str] | None = None) -> None:
+        """Move a draft and its private workspace tip in the same Git transaction."""
         remote_ref = self.ref(ref)
         git, name = self._remote(repo, write=True)
         leases = [f"--force-with-lease={remote_ref}:{expected}"]
         changes = [f"{oid}:{remote_ref}"]
+        if advance is not None:
+            key, old, head = advance
+            if (not ref.startswith("refs/codesync/wip/") or old == head
+                    or not re.fullmatch("[0-9a-f]{64}", key)
+                    or not all(re.fullmatch("[0-9a-f]{40}", value) for value in (old, head))):
+                raise Unavailable("后台工作树提交范围无法核实")
+            tip = self.ref(workarea.TIPS + key)
+            leases.append(f"--force-with-lease={tip}:{old}")
+            changes.append(f"{head}:{tip}")
         if not oid and ref.startswith("refs/codesync/wip/"):
             # Move a known draft into a recoverable private archive in the
             # *same* transaction. Never accept a partial archive or deletion.
             archive = self.retirement(expected)
-            leases.extend(["--atomic", f"--force-with-lease={archive}:"])
+            leases.append(f"--force-with-lease={archive}:")
             changes.append(f"{expected}:{archive}")
+        if len(changes) > 1:
+            leases.append("--atomic")
         res = proc.run(
             [*git, "push", "--quiet", "--no-follow-tags", "--recurse-submodules=no",
              *leases, name, *changes], timeout=proc.T_NET_LONG,

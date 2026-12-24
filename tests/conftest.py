@@ -68,3 +68,10 @@ def journal_backend(monkeypatch):
     backend = MemoryJournalBackend()
     monkeypatch.setattr(journal, "backend", backend)
     yield backend
+
+
+@pytest.fixture(autouse=True)
+def isolated_codesync_profile(tmp_path, monkeypatch):
+    """A foreground unit test must never signal or rebaseline the desktop daemon."""
+    from codesync import paths
+    monkeypatch.setattr(paths, "config_dir", lambda: tmp_path / ".test-profile" / "codesync")

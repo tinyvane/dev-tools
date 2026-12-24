@@ -4,6 +4,29 @@ Notes for future Claude sessions working on this repo.
 
 ## 项目本质
 
+### Private working copies (2.44.0)
+
+- Keep the primary checkout unchanged. `workspace refresh` reads the private layout and may
+  populate new links. Existing checkouts require a separate scoped receive after task selection.
+- Never include the managed area in generic discovery, publishing, deletion or automatic commits.
+  Require a plain owner marker, reciprocal Git links, matching source, immutable registration and
+  an authenticated private destination. Keep the legacy sibling format readable.
+- A managed tip and its registration are created atomically. A private branch can advance only by
+  verified ancestry and an exact lease. Never fall back to an ordinary push or rebase on failure.
+  When a private commit also changes the draft, push both refs with independent leases in one atomic
+  transaction. Preserve both diverging tips in private storage, even for clean local commits. A read-only
+  resume must leave remote refs alone. Guard matching and custom push ranges from the primary checkout. Verify with two clones, separate remotes and a mixed index.
+
+- Bound conflict names for managed worktrees on Windows. Use the full digest of the layout key
+  and commit ID for clean forks and the WIP OID for dirty forks. The latter already contains the
+  host and branch in the commit. Keep existing conflict refs and ordinary branch naming intact.
+- A foreground CLI sync cannot renew receipts in a running daemon. Keep its full sweep deadline.
+  When rechecking idle entries, verify the current index, disk, branch, remote and acknowledged
+  draft. Never refresh the dashboard timestamp from a foreground proof. Keep test profiles isolated.
+- Pre-capture foreground contention leaves the last observation in memory. Export only retry or saving
+  while queued. Reuse a receipt with its original age only after a matching fresh capture. Inspection
+  and publication failures must still invalidate it.
+
 ### Manual flush requests (2.43.1)
 
 - The relay only creates an exclusive, empty, local marker. The live daemon issues a fresh ticket per attempt.

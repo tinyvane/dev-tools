@@ -568,3 +568,32 @@ def test_inaccessible_checkout_retries_without_exiting_or_pruning(tmp_path, monk
     assert engine.step() == 0 and calls == [True, True]
     assert daemon.load_daemon_state()["last_result"] == "ok"
     assert (project / "edit").read_text() == "keep"
+
+
+def test_foreground_completion_cannot_postpone_live_receipt_sweep(tmp_path, monkeypatch):
+    from codesync import continuity
+    root = tmp_path / "Sources"
+    root.mkdir()
+    cfg = cfg_mod.Config(code_roots=[str(root)],
+                         daemon=cfg_mod.DaemonConfig(continuous=True, linked_worktrees=True))
+    clock = [1.0]
+    monkeypatch.setattr(daemon, "_read_foreground_sync_wall", lambda: clock[0])
+    monkeypatch.setattr(continuity, "current", lambda _: object())
+    eng = daemon.DaemonEngine()
+    eng.initialized = eng.initial_sync_completed = True
+    eng.last_full_sync_mono = eng.last_remote_check_mono = 100
+    eng.last_full_sync_at = "initial"
+    full = []
+    monkeypatch.setattr(eng, "_run_full_cycle", lambda cfg, reason, now: full.append(now) or 0)
+
+    def tick(now):
+        assert eng._step_inner(cfg=cfg, mono=now, debounce_sec=5, remote_sec=300,
+                               wake_detected=False, force_full=False) == 0
+
+    for moment in (1800, 2600, 3350, 3680):
+        clock[0] += 1
+        tick(moment)
+    assert eng.last_full_sync_mono == 100 and eng.last_full_sync_at == "initial"
+    assert not full
+    tick(100 + daemon.FULL_SYNC_BACKSTOP_SEC)
+    assert full == [100 + daemon.FULL_SYNC_BACKSTOP_SEC]

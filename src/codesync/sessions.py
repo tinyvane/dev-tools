@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 
-from codesync import checkpoint, config
+from codesync import checkpoint, config, workarea
 
 
 def _agent(process) -> str | None:
@@ -55,9 +55,11 @@ def inspect(cfg: config.Config, backend=None) -> dict:
             for root, real in roots:
                 if not cwd.is_relative_to(real) or cwd == real:
                     continue
-                name = cwd.relative_to(real).parts[0]
-                if (checkpoint.managed(cfg, root / name)
-                        and sum(os.path.lexists(base / name) for base, _ in roots) == 1):
+                base, parts = workarea.split(root, cwd.relative_to(real).parts)
+                name = parts[0]
+                if (checkpoint.managed(cfg, base / name)
+                        and sum(os.path.lexists(parent / name) for r, _ in roots
+                                for parent in (r, r / workarea.AREA)) == 1):
                     by_project.setdefault(name, set()).add(tool)
         except backend.NoSuchProcess:
             continue

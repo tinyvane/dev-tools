@@ -24,7 +24,7 @@ Key safety & convergence invariants:
    `E1` is backed up to `refs/codesync/local-backup/<ts>` and cleanly dissolved
    into `C1` / `E2` with zero false conflict.
 6. True offline dual-edit conflicts never overwrite local work: the local draft
-   is backed up to `refs/codesync/wip-conflict/<host>-<branch_key>` and surfaced.
+   is backed up under `refs/codesync/wip-conflict/` and surfaced.
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from codesync import followups, git_ops, output, paths, proc, reserved_names, wip_store
+from codesync import followups, git_ops, output, paths, proc, reserved_names, wip_store, workarea
 
 WIP_SCHEMA = 1
 WIP_MARKER = "codesync-wip-v1"
@@ -195,6 +195,15 @@ def branch_wip_key(branch: str) -> str:
 
 def remote_wip_ref(branch: str) -> str:
     return f"{REMOTE_WIP_PREFIX}{branch_wip_key(branch)}"
+
+
+def conflict_wip_ref(branch: str, oid: str) -> str:
+    # The WIP commit already contains the complete branch and host. Avoid
+    # repeating them in long Git for Windows paths for managed worktrees.
+    if workarea.private_branch(branch):
+        return CONFLICT_WIP_PREFIX + oid
+    host = re.sub(r"[^A-Za-z0-9_-]+", "-", socket.gethostname()).strip("-") or "host"
+    return f"{CONFLICT_WIP_PREFIX}{host}-{branch_wip_key(branch)}-{oid}"
 
 
 def local_remote_wip_ref(branch: str) -> str:
@@ -1108,7 +1117,12 @@ def sync_repo_shadow(
             repo=repo, ok=False, detail="处于 detached HEAD 状态，已跳过同步",
         )
 
-    if do_push and pushable:
+    managed = workarea.is_inside(repo)
+    if (managed != workarea.private_branch(branch)
+            or managed and (skip_wip or not pushable or branch != workarea.branch(repo.name)
+                            or not workarea.valid(repo.parent))):
+        return ShadowRepoOutcome(repo=repo, ok=False, detail="无法确认后台工作树，保留本地内容")
+    if do_push and pushable and not managed:
         try:
             wip_store.guard_formal_push(repo)
         except wip_store.Unavailable as exc:
@@ -1153,7 +1167,8 @@ def sync_repo_shadow(
         return outcome
     try:
         route = (inventory or wip_store.Inventory()).resolve(origin)
-        if do_pull or not is_clean:
+        tip_ref = f"refs/remotes/origin/{branch}"
+        if do_pull or not is_clean or managed:
             shared = common_dir(repo)
             with fetch_guard(repo):
                 group = (shared, route)
@@ -1163,6 +1178,9 @@ def sync_repo_shadow(
                     _fetch(repo, route, do_pull, links)
                     if do_pull and fetched is not None:
                         fetched.add(group)
+                if managed:
+                    private_key, initial_tip = workarea.read_tip(repo, route)
+                    tip_ref = workarea.TIP_CACHE + private_key
     except wip_store.Unavailable as exc:
         return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
     except (OSError, ValueError):
@@ -1214,12 +1232,19 @@ def sync_repo_shadow(
 
     def preserve_conflict() -> ShadowRepoOutcome:
         outcome.conflict = True
+        if managed and is_clean:
+            if do_push and pushable:
+                try:
+                    workarea.backup(repo, route, private_key, insp.head_oid)
+                except wip_store.Unavailable as exc:
+                    return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail=str(exc))
+            outcome.detail = "后台开发提交已分叉，保留双方版本"
+            return outcome
         if do_push and pushable:
             local_snap = create_wip_commit(repo, insp, parent_wip_oid=prev_wip_oid)
             if not local_snap:
                 return ShadowRepoOutcome(repo=repo, ok=False, conflict=True, detail="冲突快照创建失败")
-            host = re.sub(r"[^A-Za-z0-9_-]+", "-", socket.gethostname()).strip("-") or "host"
-            ref = f"{CONFLICT_WIP_PREFIX}{host}-{branch_wip_key(branch)}-{local_snap.oid}"
+            ref = conflict_wip_ref(branch, local_snap.oid)
             try:
                 route.push(repo, ref, local_snap.oid, expected="")
             except wip_store.Unavailable as exc:
@@ -1232,6 +1257,17 @@ def sync_repo_shadow(
         )
         return outcome
 
+    if managed and initial_tip != insp.head_oid:
+        # Even an entirely committed local change needs a private recovery
+        # point when another device advanced the same workspace separately.
+        local_behind = _is_ancestor(repo, insp.head_oid, initial_tip)
+        if not local_behind and (not _is_ancestor(repo, initial_tip, insp.head_oid)
+                                 or (remote_wip and expected != prev_wip_oid)):
+            return preserve_conflict()
+        if local_behind and not do_pull:
+            if is_unsynced_local:
+                return preserve_conflict()
+            return review("私有开发提交已前进，请先核对接收")
     if not remote_wip and prev_wip_oid and not is_clean:
         if not do_pull:
             # A flush cannot resurrect a remote discard or consume a deletion.
@@ -1244,7 +1280,7 @@ def sync_repo_shadow(
             return review(str(exc))
         # Older clients did not write retirement markers. Exact incorporation
         # in a verified fast-forward commit is also sufficient evidence.
-        target = _rev_parse(repo, f"refs/remotes/origin/{branch}")
+        target = _rev_parse(repo, tip_ref)
         covered = (target and target != insp.head_oid and _is_ancestor(repo, insp.head_oid, target)
                    and _rev_parse(repo, target + "^{tree}") == insp.worktree_tree_oid)
         if not archived and not covered:
@@ -1277,7 +1313,7 @@ def sync_repo_shadow(
 
     covered_by_tip = False
     if do_pull:
-        remote_branch_oid = _rev_parse(repo, f"refs/remotes/origin/{branch}")
+        remote_branch_oid = _rev_parse(repo, tip_ref)
         # The source may have slept immediately after pushing its commit.
         # Never consume an unknown snapshot, independent edit or staged delta.
         covered_by_tip = bool(
@@ -1290,6 +1326,8 @@ def sync_repo_shadow(
             local_is_behind_only = _is_ancestor(repo, insp.head_oid, remote_branch_oid)
             remote_is_behind_only = _is_ancestor(repo, remote_branch_oid, insp.head_oid)
 
+            if managed and not (local_is_behind_only or remote_is_behind_only):
+                return preserve_conflict()
             if safe_resume and (not local_is_behind_only or is_unsynced_local):
                 return review("本机有独立修改或分支分叉，需要复核")
             if (safe_resume and remote_wip and remote_wip.base_head != remote_branch_oid
@@ -1306,7 +1344,7 @@ def sync_repo_shadow(
                 ):
                     return review("远端正式提交前进，仍有未收尾草稿，已保留双方版本")
             if (not _same_content(insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False))
-                    or _rev_parse(repo, f"refs/remotes/origin/{branch}") != remote_branch_oid
+                    or _rev_parse(repo, tip_ref) != remote_branch_oid
                     or (covered_by_tip and _rev_parse(repo, rem_wip_ref) != expected)
                     or git_ops.origin_url(repo) != origin):
                 return ShadowRepoOutcome(repo=repo, ok=False, detail="拉取期间本地工作区或远端记录变化，已停止对齐")
@@ -1415,15 +1453,39 @@ def sync_repo_shadow(
 
     # 3. Push formal branch commits (if ahead) and publish/clean Shadow WIP ref.
     if do_push and pushable:
-        push_res = git_ops._run_one(repo, "push")
-        if not push_res.ok:
-            return ShadowRepoOutcome(repo=repo, ok=False, detail=push_res.detail)
+        need_publish = not is_clean and not outcome.conflict and (
+            is_unsynced_local or remote_wip is None
+            or remote_wip.worktree_tree != insp.worktree_tree_oid
+            or remote_wip.index_tree != insp.index_tree_oid
+        )
+
+        def publish_draft(oid: str) -> None:
+            if managed:
+                workarea.advance(repo, route, private_key, initial_tip, insp.head_oid,
+                                 draft=oid, expected=expected)
+            else:
+                route.push(repo, remote_wip_ref(branch), oid, expected=expected)
+
+        if managed:
+            if not do_pull and is_clean and initial_tip != insp.head_oid and remote_wip:
+                if remote_wip.oid != prev_wip_oid or not published_exactly(repo, remote_wip, insp.head_oid):
+                    return preserve_conflict()
+                should_delete_remote_wip = True
+            if not need_publish and not (should_delete_remote_wip and is_clean):
+                try:
+                    workarea.advance(repo, route, private_key, initial_tip, insp.head_oid)
+                except wip_store.Unavailable as exc:
+                    return review(str(exc))
+        else:
+            push_res = git_ops._run_one(repo, "push")
+            if not push_res.ok:
+                return ShadowRepoOutcome(repo=repo, ok=False, detail=push_res.detail)
 
         if should_delete_remote_wip and is_clean:
             if not _same_content(insp, inspect_worktree(repo, exclude_nested=exclude_nested, report_issues=False)):
                 return ShadowRepoOutcome(repo=repo, ok=False, detail="拉取期间本地工作区变化，保留远端草稿")
             try:
-                route.push(repo, remote_wip_ref(branch), "", expected=expected)
+                publish_draft("")
             except wip_store.Unavailable as exc:
                 return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
             proc.run(["git", "-C", str(repo), "update-ref", "-d", rem_wip_ref, expected], timeout=proc.T_QUICK)
@@ -1431,19 +1493,13 @@ def sync_repo_shadow(
 
             update_wip_state(clear_ledger)
         elif not is_clean and not outcome.conflict:
-            need_publish = (
-                is_unsynced_local
-                or remote_wip is None
-                or remote_wip.worktree_tree != insp.worktree_tree_oid
-                or remote_wip.index_tree != insp.index_tree_oid
-            )
             if need_publish:
                 parent_oid = remote_wip.oid if (remote_wip and remote_wip.base_head == insp.head_oid) else prev_wip_oid
                 snap = create_wip_commit(repo, insp, parent_wip_oid=parent_oid)
                 if snap is None:
                     return ShadowRepoOutcome(repo=repo, ok=False, detail="创建影子快照失败")
                 try:
-                    route.push(repo, remote_wip_ref(branch), snap.oid, expected=expected)
+                    publish_draft(snap.oid)
                 except wip_store.Unavailable as exc:
                     return ShadowRepoOutcome(repo=repo, ok=False, detail=str(exc))
                 proc.run(["git", "-C", str(repo), "update-ref", rem_wip_ref, snap.oid], timeout=proc.T_QUICK)

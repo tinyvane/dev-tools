@@ -9,10 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-import re
-import socket
 
-from codesync import config, git_ops, proc, reserved_names, shadow_wip as w, wip_store
+from codesync import config, git_ops, proc, reserved_names, shadow_wip as w, wip_store, workarea
 
 
 @dataclass(frozen=True)
@@ -57,7 +55,8 @@ def capture(repo: Path, exclude: set[str] | None = None) -> Capture:
         origin = git_ops.origin_url(repo)
         if not origin:
             raise Deferred("无可核实的远端")
-        wip_store.guard_formal_push(repo)
+        if not workarea.is_inside(repo):
+            wip_store.guard_formal_push(repo)
         scan = w.inspect_worktree(repo, exclude_nested=exclude, report_issues=False)
         if not scan.ok or scan.oversized or not scan.head_oid:
             raise Deferred("暂存区忙、存在未完成的 Git 操作或文件超限")
@@ -109,8 +108,7 @@ def _ack(item: Capture, snap: w.WipSnapshot | None) -> None:
 
 def _backup_conflict(item: Capture, route: wip_store.Route) -> str:
     assert item.snapshot
-    host = re.sub(r"[^A-Za-z0-9_-]+", "-", socket.gethostname()).strip("-") or "host"
-    ref = f"{w.CONFLICT_WIP_PREFIX}{host}-{w.branch_wip_key(item.branch)}-{item.snapshot.oid}"
+    ref = w.conflict_wip_ref(item.branch, item.snapshot.oid)
     route.push(item.repo, ref, item.snapshot.oid, expected="")
     return "conflict"
 
@@ -151,16 +149,49 @@ def publish(item: Capture, inventory: wip_store.Inventory) -> tuple[str, str]:
         # A wildcard also works when the ref is absent. Fetch only this branch.
         with w.fetch_guard(repo):
             route.fetch(repo, f"+{route.ref(remote_ref)}*:{local_ref}*")
+            if workarea.is_inside(repo):
+                key, tip = workarea.read_tip(repo, route)
         expected = w._rev_parse(repo, local_ref) or ""
         remote = w.read_wip_commit(repo, expected) if expected else None
         if expected and (remote is None or remote.branch != item.branch):
             raise Deferred("无法校验私有草稿")
+        managed = workarea.is_inside(repo)
+        head = item.inspection.head_oid
+        if managed:
+            def separate() -> tuple[str, str]:
+                if item.snapshot:
+                    return _backup_conflict(item, route), ""
+                if not w._is_ancestor(repo, head, tip):
+                    workarea.backup(repo, route, key, head)
+                    return "conflict", ""
+                return "incoming", ""
+
+            if (expected != item.previous and (not remote or not item.snapshot
+                                              or item.snapshot.fingerprint != remote.fingerprint)):
+                return separate()
+            if tip != head and not w._is_ancestor(repo, tip, head):
+                return separate()
+            if remote and remote.base_head != tip:
+                return separate()
         if remote and item.snapshot and item.snapshot.fingerprint == remote.fingerprint:
             # Previous push succeeded but its reply or the local ledger write was lost.
             _ack(item, remote)
             return "saved", remote.oid
         if _previous(repo, item.branch) != item.previous:
             raise Deferred("后台对齐已改变基线，重新读取")
+        if managed and not item.snapshot:
+            if not remote:
+                workarea.advance(repo, route, key, tip, head)
+                return "clean", ""
+            if tip == head:
+                return "review", ""
+            if not w.published_exactly(repo, remote, head):
+                return separate()
+            workarea.advance(repo, route, key, tip, head, draft="", expected=expected)
+            proc.run(["git", "-C", str(repo), "update-ref", "-d", local_ref, expected],
+                     timeout=proc.T_QUICK)
+            _ack(item, None)
+            return "clean", ""
         if not item.snapshot:
             # Clean after a checkout/commit/revert is ambiguous. Let regular
             # reconciliation decide whether to retire a known remote draft.
@@ -177,9 +208,14 @@ def publish(item: Capture, inventory: wip_store.Inventory) -> tuple[str, str]:
             # A continuation on a newly published base must retain the old
             # snapshot as an ancestor. The push itself still uses its lease.
             if (not w._is_ancestor(repo, remote.oid, item.snapshot.oid)
-                    or not _published(item, remote, route)):
+                    or (not managed and not _published(item, remote, route))):
                 return _backup_conflict(item, route), ""
-        route.push(repo, remote_ref, item.snapshot.oid, expected=expected)
+        if managed:
+            # A partial commit changes the base. The new draft still contains
+            # the old draft as a parent, including its separate index tree.
+            workarea.advance(repo, route, key, tip, head, draft=item.snapshot.oid, expected=expected)
+        else:
+            route.push(repo, remote_ref, item.snapshot.oid, expected=expected)
         _pin(repo, local_ref, item.snapshot.oid, expected)
         _ack(item, item.snapshot)
         return "saved", item.snapshot.oid
@@ -197,7 +233,15 @@ def managed(cfg: config.Config, repo: Path) -> bool:
                 or not (marker.is_dir() or marker.is_file())):
             return False
         roots = [root.resolve(strict=True) for root in cfg.code_roots_expanded]
-        if roots.count(repo.resolve(strict=True).parent) != 1:
+        owner = repo.resolve(strict=True).parent
+        inside = workarea.is_inside(repo)
+        if inside:
+            if (not cfg.daemon or not cfg.daemon.linked_worktrees or not cfg.daemon.continuous
+                    or not marker.is_file() or not workarea.branch(repo.name)
+                    or not workarea.valid(repo.parent) or owner in roots):
+                return False
+            owner = owner.parent
+        if roots.count(owner) != 1:
             return False
         skipped = {name.casefold() for name in commit.shadow_skip}
         if repo.name.casefold() in skipped:
@@ -210,10 +254,18 @@ def managed(cfg: config.Config, repo: Path) -> bool:
                     or common.parent.name.casefold() in skipped
                     or git_dir.resolve(strict=True).parent != common / "worktrees"):
                 return False
+            if inside and (common.parent.parent != owner
+                           or not reserved_names.is_plain_directory(common.parent)
+                           or not reserved_names.is_plain_directory(common)
+                           or not reserved_names.is_plain_directory(common / "worktrees")
+                           or not reserved_names.is_plain_directory(git_dir)):
+                return False
             backlink = git_dir / "gitdir"
             if not backlink.is_file() or backlink.is_symlink():
                 return False
             if not (git_dir / backlink.read_text(encoding="utf-8").strip()).samefile(marker):
+                return False
+            if inside and w._current_branch(repo) != workarea.branch(repo.name):
                 return False
         return True
     except (OSError, RuntimeError, ValueError):
